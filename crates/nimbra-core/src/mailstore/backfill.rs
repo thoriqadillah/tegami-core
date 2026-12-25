@@ -618,7 +618,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
             .and_then(|(limit, by_hour)| budget_wait(by_hour, *limit, SystemTime::now()))
         {
             eprintln!(
-                "nimbra: older mail: the day's download budget is used; going on in {} min",
+                "tegami: older mail: the day's download budget is used; going on in {} min",
                 wait.as_secs().div_ceil(60)
             );
             let mut control = locked(&shared.control);
@@ -642,7 +642,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
             if bytes > 0 {
                 add_bytes(&mut by_hour, bytes, SystemTime::now());
                 if db.set_fill_bytes(by_hour).is_err() {
-                    eprintln!("nimbra: older mail: could not keep what it downloaded");
+                    eprintln!("tegami: older mail: could not keep what it downloaded");
                 }
             }
         }
@@ -694,7 +694,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
         let took = started.elapsed();
         if took >= SLOW_STEP {
             eprintln!(
-                "nimbra: older mail: a step took {} s ({})",
+                "tegami: older mail: a step took {} s ({})",
                 took.as_secs(),
                 stage.unwrap_or("done")
             );
@@ -703,7 +703,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
             Ok(Step::Done) => {
                 control.progress.done = true;
                 eprintln!(
-                    "nimbra: older mail all kept ({} threads, {} passed over)",
+                    "tegami: older mail all kept ({} threads, {} passed over)",
                     control.progress.threads,
                     passed.len()
                 );
@@ -714,11 +714,11 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
             Err(_) => {
                 let why = stalled.map_or("the account is busy", Stalled::words);
                 if stalled == Some(Stalled::SignedOut) {
-                    eprintln!("nimbra: older mail stopped ({why})");
+                    eprintln!("tegami: older mail stopped ({why})");
                     break;
                 }
                 eprintln!(
-                    "nimbra: older mail paused ({why}); trying again in {} s",
+                    "tegami: older mail paused ({why}); trying again in {} s",
                     wait.as_secs()
                 );
             }
@@ -739,7 +739,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
 fn say(progress: &Progress) {
     if let Some(stage) = progress.stage() {
         eprintln!(
-            "nimbra: older mail: {stage} ({} threads, {} messages listed, {} without their messages)",
+            "tegami: older mail: {stage} ({} threads, {} messages listed, {} without their messages)",
             progress.threads, progress.messages, progress.without_messages
         );
     }

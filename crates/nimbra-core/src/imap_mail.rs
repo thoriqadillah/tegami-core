@@ -1904,7 +1904,7 @@ impl<S: Read + Write> Fetcher<'_, S> {
         if current != 0 && current != validity {
             // Which of the two, for a report (#739 in the desktop app): no folder name.
             eprintln!(
-                "nimbra: imap: a message's folder has another UIDVALIDITY now \
+                "tegami: imap: a message's folder has another UIDVALIDITY now \
                  ({validity} when it was read, {current} on the server)"
             );
             bail!(crate::mail::Answered::gone(
@@ -2619,7 +2619,7 @@ impl Client {
                 .is_some_and(|connection| !connection.alive(watch_gen))
             {
                 eprintln!(
-                    "nimbra: a quiet connection to the mail server was gone; opening another"
+                    "tegami: a quiet connection to the mail server was gone; opening another"
                 );
                 *slot = None;
                 *self.folders.lock().unwrap() = None;
@@ -2771,7 +2771,7 @@ impl Client {
                 // without CONDSTORE every check reads every message's flags again.
                 let says = |name: &str| if can(&after, name) { "yes" } else { "no" };
                 eprintln!(
-                    "nimbra: the mail server: CONDSTORE {}, QRESYNC {}, LIST-STATUS {}, PREVIEW {}",
+                    "tegami: the mail server: CONDSTORE {}, QRESYNC {}, LIST-STATUS {}, PREVIEW {}",
                     says("CONDSTORE"),
                     says("QRESYNC"),
                     says("LIST-STATUS"),
@@ -3481,7 +3481,7 @@ impl Client {
             // For the debug log: which kind of folder, never its name (a label's name is
             // the user's own).
             eprintln!(
-                "nimbra: indexed {} ({} of {} messages) in {} ms",
+                "tegami: indexed {} ({} of {} messages) in {} ms",
                 folder_kind(folder),
                 known.messages.len(),
                 mailbox.exists,
@@ -3534,7 +3534,7 @@ impl Client {
                         if changed.is_none() {
                             // Every flag is asked for instead, now and from here on.
                             eprintln!(
-                                "nimbra: the mail server refused CHANGEDSINCE, so it is no \
+                                "tegami: the mail server refused CHANGEDSINCE, so it is no \
                                  longer asked for it"
                             );
                             connection.abilities.condstore = false;
@@ -4094,11 +4094,11 @@ impl Client {
             ask,
             &mut |uid, error, left_out| match left_out {
                 Some(left_out) => eprintln!(
-                    "nimbra: {host} sent UID {uid} of {folder} in a form that could not be \
+                    "tegami: {host} sent UID {uid} of {folder} in a form that could not be \
                      read, so it was listed without {left_out} ({error})"
                 ),
                 None => eprintln!(
-                    "nimbra: {host} sent UID {uid} of {folder} in a form that could not be \
+                    "tegami: {host} sent UID {uid} of {folder} in a form that could not be \
                      read, so it was passed over ({error})"
                 ),
             },
@@ -4409,7 +4409,7 @@ impl Client {
             };
             // Never the error itself: it may repeat the search, a Message-ID.
             eprintln!(
-                "nimbra: a search of {} for an old conversation's replies failed, \
+                "tegami: a search of {} for an old conversation's replies failed, \
                  so it was passed over",
                 folder_kind(folder)
             );
@@ -4652,7 +4652,7 @@ impl Client {
         };
         match json.and_then(|json| store.save_newest_json(INDEX, json, taken)) {
             Ok(()) => *self.saved.lock().unwrap() = Some((at, Instant::now())),
-            Err(_) => eprintln!("nimbra: could not save the mail index"),
+            Err(_) => eprintln!("tegami: could not save the mail index"),
         }
     }
 
@@ -6365,7 +6365,7 @@ impl Client {
                 .raw(&folder, validity, uid)?
                 .ok_or_else(|| {
                     eprintln!(
-                        "nimbra: imap: the server has no message with UID {uid} in its folder"
+                        "tegami: imap: the server has no message with UID {uid} in its folder"
                     );
                     anyhow!(crate::mail::Answered::gone(
                         "That message is not here any more."
@@ -6405,7 +6405,7 @@ impl Client {
         let Some((now, raw)) = found else {
             return Err(gone);
         };
-        eprintln!("nimbra: imap: a forwarded message was found again by its Message-ID");
+        eprintln!("tegami: imap: a forwarded message was found again by its Message-ID");
         let raw = Arc::new(raw);
         keep_raw(&mut self.raw.lock().unwrap(), &now, raw.clone());
         Ok(raw)
@@ -6627,7 +6627,7 @@ impl Client {
             && let Err(error) = self.delete_draft(id)
             && !crate::mail::is_gone(&error)
         {
-            eprintln!("nimbra: a sent message's draft was left in Drafts");
+            eprintln!("tegami: a sent message's draft was left in Drafts");
         }
         Ok(copy)
     }
@@ -6641,7 +6641,7 @@ impl Client {
             Ok(())
         });
         if indexed.is_err() {
-            eprintln!("nimbra: could not refresh the Sent index after submission");
+            eprintln!("tegami: could not refresh the Sent index after submission");
         }
         self.save();
     }
@@ -6710,7 +6710,7 @@ impl Client {
         *self.folders.lock().unwrap() = None;
         // Which kind of folder, never its name (a label's name is the user's own).
         eprintln!(
-            "nimbra: {} was passed over in this look ({error:#})",
+            "tegami: {} was passed over in this look ({error:#})",
             folder_kind(folder)
         );
         true
@@ -8112,7 +8112,7 @@ impl Provider for Client {
                 .swap(true, std::sync::atomic::Ordering::Relaxed)
             {
                 eprintln!(
-                    "nimbra: All Mail not shown in IMAP; counting each label's folder instead"
+                    "tegami: All Mail not shown in IMAP; counting each label's folder instead"
                 );
             }
             // Every label's folder is selected and searched: only when due, else the last.
@@ -8316,7 +8316,7 @@ fn hedged<T: Send + 'static>(
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => bail!("the sign-in ended"),
     }
     eprintln!(
-        "nimbra: signing in to the mail server took over {} s; trying a second connection",
+        "tegami: signing in to the mail server took over {} s; trying a second connection",
         after.as_secs()
     );
     start(sender);

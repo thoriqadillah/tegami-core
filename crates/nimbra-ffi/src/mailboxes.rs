@@ -386,7 +386,7 @@ impl Engine {
             messages: messages.iter().map(MailMessage::from).collect(),
         };
         if listing::keep_thread(&open.store, &thread_id, messages).is_err() {
-            eprintln!("nimbra: could not keep a thread on the device");
+            eprintln!("tegami: could not keep a thread on the device");
         }
         Ok(thread)
     }

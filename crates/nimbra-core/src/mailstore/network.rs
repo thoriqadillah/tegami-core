@@ -626,7 +626,7 @@ fn changes(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Resul
     // A relist cut short (the check given up, the app quit) goes on where it stopped.
     if let Some(due) = db.value::<RelistDue>(RELIST_DUE)? {
         eprintln!(
-            "nimbra: listing kept mailboxes again goes on ({} left)",
+            "tegami: listing kept mailboxes again goes on ({} left)",
             due.names.len()
         );
         return finish_relist(client, db, kept, due, count_ids);
@@ -996,7 +996,7 @@ fn relist(
         names: kept.iter().map(|listed| listed.name.clone()).collect(),
     };
     eprintln!(
-        "nimbra: the change feed expired; listing {} kept mailboxes again",
+        "tegami: the change feed expired; listing {} kept mailboxes again",
         due.names.len()
     );
     let saved = due.clone();

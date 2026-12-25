@@ -1220,7 +1220,30 @@ impl Outgoing {
             .from
             .as_ref()
             .map_or(keys.address(), |from| from.address.as_str());
-        self.build("", self.from.as_ref(), sender, draft, extra, keys)
+        // Tracked: our own Message-ID, which the pixel names (Gmail keeps one it is given).
+        let message_id = if !draft && self.tracks() {
+            Some(new_message_id(sender)?)
+        } else {
+            None
+        };
+        let prelude = message_id
+            .as_ref()
+            .map_or(String::new(), |id| format!("Message-ID: {id}\r\n"));
+        self.build(
+            &prelude,
+            message_id.as_deref(),
+            self.from.as_ref(),
+            sender,
+            draft,
+            extra,
+            keys,
+        )
+    }
+
+    /// Whether sending it adds the open-tracking pixel (`pixel`): only to HTML that is
+    /// neither signed nor encrypted, as a pixel would change what was signed.
+    pub(crate) fn tracks(&self) -> bool {
+        crate::pixel::armed() && self.html.is_some() && !self.protection.any()
     }
 
     /// The message: `prelude` (headers that come first), a From header for `from` when
@@ -1229,6 +1252,7 @@ impl Outgoing {
     fn build(
         &self,
         prelude: &str,
+        message_id: Option<&str>,
         from: Option<&Person>,
         sender: &str,
         draft: bool,
@@ -1261,6 +1285,15 @@ impl Outgoing {
         // nothing of header protection (its Legacy Display Element).
         let protect_headers = header_protection::applies(self.protection, draft);
         let subject = clean_header(&self.subject);
+        // Our pixels in what it quotes go: only its own may count.
+        let html = html.map(|html| crate::pixel::strip(&html).into_owned());
+        let html = match (html, message_id) {
+            (Some(html), Some(id)) if !draft && self.tracks() => {
+                let seen: Vec<&str> = to.iter().chain(&cc).map(String::as_str).collect();
+                Some(crate::pixel::add(&html, id, &seen, &subject).unwrap_or(html))
+            }
+            (html, _) => html,
+        };
         let html = match html {
             Some(html) if protect_headers => Some(header_protection::legacy_html(&subject, &html)),
             html => html,
@@ -1491,7 +1524,7 @@ impl Outgoing {
             "From: {from}\r\nDate: {}\r\nMessage-ID: {message_id}\r\n",
             chrono::Local::now().to_rfc2822()
         );
-        self.build(&prelude, None, &sender, draft, extra, keys)
+        self.build(&prelude, Some(message_id), None, &sender, draft, extra, keys)
     }
 }
 

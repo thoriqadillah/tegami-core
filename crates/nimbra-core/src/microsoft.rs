@@ -110,7 +110,7 @@ impl Config {
     pub fn new(client_id: &str) -> Option<Self> {
         let client_id = client_id.trim();
         if !is_guid(client_id) {
-            eprintln!("nimbra: NIMBRA_MICROSOFT_CLIENT_ID is not a GUID, so it is not used");
+            eprintln!("tegami: NIMBRA_MICROSOFT_CLIENT_ID is not a GUID, so it is not used");
             return None;
         }
         Some(Self {
@@ -483,7 +483,7 @@ impl Tokens {
             && store_refresh_token(&self.account, &new).is_err()
         {
             // The old one still works for a while; this one is kept in memory meanwhile.
-            eprintln!("nimbra: could not save the renewed Microsoft sign-in");
+            eprintln!("tegami: could not save the renewed Microsoft sign-in");
         }
         Ok(reply)
     }

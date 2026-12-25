@@ -567,7 +567,7 @@ impl Store {
     /// reads as nothing. Blocking.
     pub fn load<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
         if !self.wait_for_writer(name, Some(READ_WAIT)) {
-            eprintln!("nimbra: read “{name}” before the writer got to it");
+            eprintln!("tegami: read “{name}” before the writer got to it");
         }
         self.read(name)
     }
@@ -658,7 +658,7 @@ impl Store {
                     .lane(name, |lane| lane.saved > taken && lane.changed < taken)
                     .unwrap_or(false);
                 if !replaced && let Err(error) = store.write(name, &value) {
-                    eprintln!("nimbra: could not save “{name}”: {error:#}");
+                    eprintln!("tegami: could not save “{name}”: {error:#}");
                 }
             },
         );
@@ -685,7 +685,7 @@ impl Store {
                 let said = change(&mut value);
                 let written = store.write(name, &value).map(|()| said);
                 if let Err(error) = &written {
-                    eprintln!("nimbra: could not save “{name}”: {error:#}");
+                    eprintln!("tegami: could not save “{name}”: {error:#}");
                 }
                 answer.send(written).ok();
             },
@@ -1146,7 +1146,7 @@ fn set_aside(dir: &Path) -> Result<()> {
     crate::mailstore::close_in(dir);
     let _ = std::fs::remove_dir_all(&aside);
     std::fs::rename(dir, &aside).context("setting the mail store without a key aside")?;
-    eprintln!("nimbra: the mail store's key was gone; its files were set aside");
+    eprintln!("tegami: the mail store's key was gone; its files were set aside");
     Ok(())
 }
 

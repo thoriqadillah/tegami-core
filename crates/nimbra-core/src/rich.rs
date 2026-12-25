@@ -928,6 +928,10 @@ pub enum ImageKind {
 /// server claims.
 pub fn fetch_image(url: &str) -> Result<(ImageKind, Vec<u8>)> {
     const MAX_REDIRECTS: usize = 3;
+    // Our own open-tracking pixel: loading it would count as the recipient's open.
+    if crate::pixel::is_ours(url) {
+        bail!("open-tracking pixel");
+    }
     let mut url = image_url(url)?;
     // The checked addresses are the ones connected to: no second lookup can swap them.
     let agent = crate::http::build(

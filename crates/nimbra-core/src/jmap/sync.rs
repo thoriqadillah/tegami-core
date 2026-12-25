@@ -176,7 +176,7 @@ impl Client {
         };
         let index = self.index.lock().unwrap();
         if let Err(error) = store.save(&self.index_record(), &*index) {
-            eprintln!("nimbra: could not keep the JMAP index: {error:#}");
+            eprintln!("tegami: could not keep the JMAP index: {error:#}");
         }
     }
 

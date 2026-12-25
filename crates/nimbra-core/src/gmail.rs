@@ -1115,7 +1115,7 @@ impl Client {
         kept.sort_by_key(|(_, _, _, row)| std::cmp::Reverse(row.timestamp_ms));
         kept.truncate(KEPT_ROWS);
         if store.save_newest(ROWS, &kept, taken).is_err() {
-            eprintln!("nimbra: could not save the list rows");
+            eprintln!("tegami: could not save the list rows");
         }
     }
 
@@ -2842,7 +2842,9 @@ impl Client {
     /// elsewhere: sending it as a new message could send it twice.
     pub fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
         outgoing.recipients()?;
-        if outgoing.protection.any() {
+        // Tracked too: the pixel names a Message-ID of ours, which a draft Gmail sends
+        // as it is saved does not keep.
+        if outgoing.protection.any() || outgoing.tracks() {
             return self.send_sealed_draft(id, outgoing);
         }
         let saved = self
@@ -2892,7 +2894,7 @@ impl Client {
         if let Err(error) = self.delete_draft(id)
             && !is_gone(&error)
         {
-            eprintln!("nimbra: a sent message's draft was left in Drafts");
+            eprintln!("tegami: a sent message's draft was left in Drafts");
         }
         Ok(())
     }
@@ -2944,7 +2946,7 @@ impl Client {
         let extra = self.kept_files(outgoing).map_err(before_sending)?;
         let raw = outgoing.to_rfc822(false, &extra, &self.keys())?;
         let thread_id = thread_of(outgoing)?;
-        if raw.len() > 1_000_000 {
+        let sent = if raw.len() > 1_000_000 {
             let mut metadata = serde_json::json!({});
             if let Some(thread_id) = thread_id {
                 metadata["threadId"] = thread_id.into();
@@ -2954,7 +2956,7 @@ impl Client {
                 metadata,
                 &raw,
             )
-            .map_err(while_sending)?;
+            .map_err(while_sending)?
         } else {
             let mut body = serde_json::json!({ "raw": URL_SAFE_NO_PAD.encode(&raw) });
             if let Some(thread_id) = thread_id {
@@ -2964,9 +2966,38 @@ impl Client {
                 http().post(&format!("{API}/messages/send")),
                 Some(body),
             )
-            .map_err(while_sending)?;
+            .map_err(while_sending)?
+        };
+        // Tracked: Gmail gave it a Message-ID of its own in place of the one its pixel names.
+        if outgoing.tracks()
+            && let Some(ours) = crate::pixel::message_id_of(&raw)
+            && let Some(id) = sent["id"].as_str()
+        {
+            match self.message_id_header(id) {
+                Some(theirs) => crate::pixel::alias(ours, &theirs),
+                None => eprintln!("tegami: could not read a tracked email's Gmail id"),
+            }
         }
         Ok(())
+    }
+
+    /// The Message-ID header of message `id`, as Gmail keeps it. Blocking (network).
+    fn message_id_header(&self, id: &str) -> Option<String> {
+        let message: serde_json::Value = self
+            .send(
+                http()
+                    .get(&format!("{API}/messages/{id}"))
+                    .query("format", "metadata")
+                    .query("metadataHeaders", "Message-ID"),
+                None,
+            )
+            .ok()?;
+        message["payload"]["headers"]
+            .as_array()?
+            .iter()
+            .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("Message-ID")))?["value"]
+            .as_str()
+            .map(|v| v.trim().to_string())
     }
 
     /// Deletes everything in Trash or Spam for good (`Provider::empty_bin`): its messages,
@@ -3352,7 +3383,7 @@ impl Provider for Client {
             return;
         };
         if let Err(error) = self.move_sender(address, category) {
-            eprintln!("nimbra: a sender's threads were not moved to their category: {error:#}");
+            eprintln!("tegami: a sender's threads were not moved to their category: {error:#}");
         }
     }
     fn people_page(&self, sent: bool, page: Option<&str>) -> Result<(Vec<Met>, Option<String>)> {
@@ -4000,10 +4031,10 @@ fn note_slow_down(code: u16, body: &str, asked: Option<Duration>) {
     let reason = slow_down_reason(code, body);
     match asked {
         Some(wait) => eprintln!(
-            "nimbra: Gmail asked to slow down ({code}, {reason}, wait {} s)",
+            "tegami: Gmail asked to slow down ({code}, {reason}, wait {} s)",
             wait.as_secs()
         ),
-        None => eprintln!("nimbra: Gmail asked to slow down ({code}, {reason})"),
+        None => eprintln!("tegami: Gmail asked to slow down ({code}, {reason})"),
     }
 }
 

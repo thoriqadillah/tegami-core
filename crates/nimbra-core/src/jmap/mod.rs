@@ -1581,7 +1581,7 @@ impl Provider for Client {
         if let Err(error) = self.delete_draft(id)
             && !crate::mail::is_gone(&error)
         {
-            eprintln!("nimbra: a sent message's draft was left in Drafts");
+            eprintln!("tegami: a sent message's draft was left in Drafts");
         }
         Ok(())
     }

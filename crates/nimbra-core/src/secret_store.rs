@@ -189,7 +189,7 @@ fn started_within(wait: Duration, start: impl FnOnce(&dyn Fn()) + Send + 'static
     let starting = std::thread::spawn(move || start(&|| _ = told.send(())));
     match heard.recv_timeout(wait) {
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            eprintln!("nimbra: {Unavailable} within {}s", wait.as_secs());
+            eprintln!("tegami: {Unavailable} within {}s", wait.as_secs());
             false
         }
         _ => {
@@ -214,7 +214,7 @@ fn make_default_collection(started: &dyn Fn()) {
     }
     // Labelled as GNOME labels the one it makes at login, and made the default.
     if let Err(error) = service.create_collection("Login", "default") {
-        eprintln!("nimbra: the system keyring has no default collection ({error})");
+        eprintln!("tegami: the system keyring has no default collection ({error})");
     }
 }
 

@@ -80,6 +80,7 @@ pub mod oauth;
 pub mod openpgp;
 pub mod outbox;
 pub mod paths;
+pub mod pixel;
 pub mod private_net;
 pub mod protection;
 pub mod push;

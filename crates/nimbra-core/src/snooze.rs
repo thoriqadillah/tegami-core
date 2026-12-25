@@ -94,7 +94,7 @@ pub fn wake_kept(store: &Store, client: &mail::Client, item: &Snooze) -> anyhow:
             })
             .is_err()
     {
-        eprintln!("nimbra: could not save the snoozed list");
+        eprintln!("tegami: could not save the snoozed list");
     }
     woken
 }

@@ -318,7 +318,7 @@ impl Keys {
 /// read (no signature checked, not decrypted, not a key). Nothing of the bytes is logged.
 pub(super) fn guarded<T>(fallback: impl FnOnce() -> T, read: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| {
-        eprintln!("nimbra: OpenPGP could not read a message or key, and left it unread");
+        eprintln!("tegami: OpenPGP could not read a message or key, and left it unread");
         fallback()
     })
 }

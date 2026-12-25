@@ -708,7 +708,7 @@ fn skipped(error: &anyhow::Error) {
     } else {
         "failed"
     };
-    eprintln!("nimbra: a shared mailbox {why}; it is read again on the next check");
+    eprintln!("tegami: a shared mailbox {why}; it is read again on the next check");
 }
 
 #[cfg(test)]

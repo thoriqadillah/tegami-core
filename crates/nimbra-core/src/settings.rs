@@ -2546,7 +2546,7 @@ impl<T: Send + 'static> Latest<T> {
 
     fn write_one(&self, value: &T, given: u64) {
         if let Err(error) = (self.write)(value) {
-            eprintln!("nimbra: could not save settings: {error:#}");
+            eprintln!("tegami: could not save settings: {error:#}");
         }
         let mut state = self.lock();
         state.written = state.written.max(given);

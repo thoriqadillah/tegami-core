@@ -347,7 +347,7 @@ impl Delegated {
         for share in &self.shares {
             match store.within(&share.id) {
                 Ok(within) => share.client.keep_rows_in(&Arc::new(within)),
-                Err(_) => eprintln!("nimbra: a shared mailbox's store could not be opened"),
+                Err(_) => eprintln!("tegami: a shared mailbox's store could not be opened"),
             }
         }
     }
@@ -370,7 +370,7 @@ fn skipped(error: &anyhow::Error) {
     } else {
         "failed"
     };
-    eprintln!("nimbra: a shared mailbox {why}; it is read again on the next check");
+    eprintln!("tegami: a shared mailbox {why}; it is read again on the next check");
 }
 
 impl Provider for Delegated {
@@ -702,7 +702,7 @@ impl Provider for Delegated {
             if let Err(error) = self.delete_draft(id)
                 && !crate::mail::is_gone(&error)
             {
-                eprintln!("nimbra: a sent message's draft was left in a shared mailbox");
+                eprintln!("tegami: a sent message's draft was left in a shared mailbox");
             }
             return Ok(copy);
         }

@@ -166,7 +166,7 @@ impl Job {
     ) -> Vec<Arc<Self>> {
         let recovery = Self::recover(account, client, store);
         if recovery.incomplete {
-            eprintln!("nimbra: could not check all pending messages");
+            eprintln!("tegami: could not check all pending messages");
         }
         recovery.jobs
     }
@@ -286,7 +286,7 @@ impl Job {
         }
         self.kept.store(saved, Ordering::Relaxed);
         if !saved {
-            eprintln!("nimbra: could not save the message being sent");
+            eprintln!("tegami: could not save the message being sent");
         }
         saved
     }

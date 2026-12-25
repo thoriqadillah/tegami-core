@@ -81,10 +81,23 @@ pub fn remove(store: &Store, draft_id: &str) -> anyhow::Result<()> {
 /// As before `send_with_report`: a send whose answer never came is tried again on a later
 /// check, as `None`.
 pub fn send(store: &Store, client: &mail::Client, draft_id: &str) -> Option<Outcome> {
-    send_once(store, draft_id, false, || {
-        client.send_saved_with_copy(draft_id)
-    })
-    .and_then(SendReport::completed)
+    send_once(store, draft_id, false, || submit(client, draft_id))
+        .and_then(SendReport::completed)
+}
+
+/// Sends the draft: as it is saved, or, with open tracking on (`pixel`), built again from
+/// what it says, so it carries a pixel as one sent from the composer does (a saved draft
+/// has none). A draft that cannot be read goes as it is saved, which tells why it fails.
+fn submit(client: &mail::Client, draft_id: &str) -> anyhow::Result<mail::SentCopy> {
+    if crate::pixel::armed()
+        && let Ok(draft) = client.draft(draft_id)
+    {
+        let outgoing = mail::Outgoing::from(&draft);
+        if outgoing.tracks() {
+            return client.send_with_copy(Some(draft_id), &outgoing);
+        }
+    }
+    client.send_saved_with_copy(draft_id)
 }
 
 impl SendReport {
@@ -106,9 +119,7 @@ pub fn send_with_report(
     client: &mail::Client,
     draft_id: &str,
 ) -> Option<SendReport> {
-    send_once(store, draft_id, true, || {
-        client.send_saved_with_copy(draft_id)
-    })
+    send_once(store, draft_id, true, || submit(client, draft_id))
 }
 
 /// `once`: never submit a second time after an unclear answer (`send_with_report`).
@@ -152,7 +163,7 @@ fn send_once(
     if remove(store, draft_id).is_ok() {
         store.remove(&name);
     } else {
-        eprintln!("nimbra: could not save the send-later list");
+        eprintln!("tegami: could not save the send-later list");
     }
     Some(outcome)
 }

@@ -287,7 +287,7 @@ impl MailStore {
                             let took = started.elapsed();
                             if took >= SLOW_WRITE {
                                 eprintln!(
-                                    "nimbra: a mail database write took {:.1} s ({})",
+                                    "tegami: a mail database write took {:.1} s ({})",
                                     took.as_secs_f32(),
                                     handed_from(from)
                                 );
@@ -451,7 +451,7 @@ impl MailStore {
                     None => "no write running".into(),
                 };
                 eprintln!(
-                    "nimbra: read the mail database before the writer got to it ({running}, {waiting} writes waiting)"
+                    "tegami: read the mail database before the writer got to it ({running}, {waiting} writes waiting)"
                 );
             }
         }
@@ -516,7 +516,7 @@ impl MailStore {
             });
             if let Err(error) = cleared {
                 eprintln!(
-                    "nimbra: clearing the mail database failed: {}",
+                    "tegami: clearing the mail database failed: {}",
                     error.root_cause()
                 );
                 return;
@@ -524,7 +524,7 @@ impl MailStore {
             // Outside a transaction, which VACUUM cannot run in. A reader still holding the
             // log only keeps the checkpoint from emptying it this time.
             if let Err(error) = compact(connection) {
-                eprintln!("nimbra: compacting the mail database failed: {error}");
+                eprintln!("tegami: compacting the mail database failed: {error}");
             }
         }));
     }
@@ -917,7 +917,7 @@ impl MailStore {
         {
             self.hand_over(Box::new(|connection| {
                 if let Err(error) = compact(connection) {
-                    eprintln!("nimbra: compacting the mail database failed: {error}");
+                    eprintln!("tegami: compacting the mail database failed: {error}");
                 }
             }));
         }
@@ -1084,7 +1084,7 @@ fn relabel_together(connection: &mut Connection, relabels: &[Relabel]) {
 /// Says in the log that a write nobody waits for failed, without its data.
 fn say_failed(error: &anyhow::Error) {
     eprintln!(
-        "nimbra: a mail database write failed: {}",
+        "tegami: a mail database write failed: {}",
         error.root_cause()
     );
 }

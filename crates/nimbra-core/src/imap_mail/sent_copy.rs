@@ -47,7 +47,7 @@ impl Pending {
 
     fn clear(&self) {
         if clear(&self.store, &self.name).is_err() {
-            eprintln!("nimbra: could not remove the local Sent copy");
+            eprintln!("tegami: could not remove the local Sent copy");
         }
     }
 
@@ -109,7 +109,7 @@ fn submit(
     let pending = store.and_then(|store| match Pending::prepare(store, raw) {
         Ok(pending) => Some(pending),
         Err(_) => {
-            eprintln!("nimbra: could not keep a local Sent copy");
+            eprintln!("tegami: could not keep a local Sent copy");
             None
         }
     });
@@ -130,10 +130,10 @@ fn submit(
         return Ok(result);
     }
     if saved {
-        eprintln!("nimbra: SMTP accepted the message, Sent unconfirmed, copy kept locally");
+        eprintln!("tegami: SMTP accepted the message, Sent unconfirmed, copy kept locally");
         Ok(SentCopy::SavedLocally)
     } else {
-        eprintln!("nimbra: SMTP accepted the message, Sent recovery unavailable");
+        eprintln!("tegami: SMTP accepted the message, Sent recovery unavailable");
         Ok(SentCopy::Unconfirmed)
     }
 }
@@ -207,7 +207,7 @@ fn forget_old(store: &Store) {
             && let Some(_claim) = store.claim(&name)
             && clear(store, &name).is_err()
         {
-            eprintln!("nimbra: could not remove an old local Sent copy");
+            eprintln!("tegami: could not remove an old local Sent copy");
         }
     }
 }
@@ -221,7 +221,7 @@ fn drop_copies(store: &Store) -> Option<SentCopy> {
             continue;
         };
         if clear(store, &name).is_err() {
-            eprintln!("nimbra: could not remove a local Sent copy");
+            eprintln!("tegami: could not remove a local Sent copy");
         }
         result = Some(SentCopy::ProviderManaged);
     }
@@ -255,7 +255,7 @@ fn recover(
         };
         if filed {
             if clear(store, &name).is_err() {
-                eprintln!("nimbra: filed a message but could not remove the local Sent copy");
+                eprintln!("tegami: filed a message but could not remove the local Sent copy");
             }
             result.get_or_insert(SentCopy::Confirmed);
         } else if !accepted {

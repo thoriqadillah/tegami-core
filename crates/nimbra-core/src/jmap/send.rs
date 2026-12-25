@@ -272,7 +272,7 @@ impl Client {
             if let Err(error) = self.destroy_draft(id)
                 && !crate::mail::is_gone(&error)
             {
-                eprintln!("nimbra: a sent message's draft was left in Drafts");
+                eprintln!("tegami: a sent message's draft was left in Drafts");
             }
             return Ok(());
         }
@@ -298,7 +298,7 @@ impl Client {
         if let Err(error) = self.destroy(&[email.id])
             && !crate::mail::is_gone(&error)
         {
-            eprintln!("nimbra: a sent message's draft was left in Drafts");
+            eprintln!("tegami: a sent message's draft was left in Drafts");
         }
         Ok(())
     }

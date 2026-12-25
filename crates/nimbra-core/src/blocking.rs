@@ -361,7 +361,7 @@ pub fn screen(client: &mail::Client, store: &Store, fresh: Vec<String>) -> Vec<S
             if let Some(label) = &label
                 && put_away(client, &thread.id, label).is_err()
             {
-                eprintln!("nimbra: could not move a blocked thread");
+                eprintln!("tegami: could not move a blocked thread");
             }
             false
         })
@@ -480,7 +480,7 @@ fn remember_label(store: &Store, label: Option<&str>) {
         })
         .is_err()
     {
-        eprintln!("nimbra: could not save the blocked senders");
+        eprintln!("tegami: could not save the blocked senders");
     }
 }
 

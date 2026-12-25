@@ -349,7 +349,7 @@ impl Unfinished {
         let kept = store
             .is_some_and(|store| scheduled::add(&store, Scheduled { draft_id, ..item }).is_ok());
         if !kept {
-            eprintln!("nimbra: could not save the send-later list");
+            eprintln!("tegami: could not save the send-later list");
         }
     }
 }
@@ -406,7 +406,7 @@ impl Queue {
             )
         };
         if saved.is_err() || settled().is_err() {
-            eprintln!("nimbra: could not save the offline queue");
+            eprintln!("tegami: could not save the offline queue");
         }
     }
 }

@@ -1593,7 +1593,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. With `Preferences::deduplicate_mail` on, an email that another account's
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
      * notification named, or that was read there, is not named again. Mail that waits in the
      * Screener (`set_screener`) is not named nor counted. Network.
      */
@@ -2857,12 +2858,22 @@ public protocol EngineProtocol: AnyObject, Sendable {
     /**
      * Makes a Space at the end and returns its id. With no Spaces yet, a first one named
      * `first_name` ("Personal", in the app's language) is made before it, holding every
-     * account, so there are two. The name is kept as one line of at most
+     * account, so there are two (`make_space` places accounts too). The name is kept as one line of at most
      * `space_name_chars()`, trimmed; an empty one is refused (`invalid`). `icon` is the
      * app's name for it (`None`: the name's first letter); a `color` that is not one of
      * `color_palette()`'s is taken as `None`. It is not shown: `switch_space` to it. Disk.
      */
     func addSpace(firstName: String, name: String, icon: String?, color: String?) throws  -> String
+    
+    /**
+     * New Space: makes one at the end with these accounts in it, and returns its id. With no
+     * Spaces yet, the accounts left out go in a first one named `first_name` ("Personal", in
+     * the app's language), with the icon "house"; when none is left out, the new Space
+     * stands alone. The name, icon and colour are kept as `add_space` keeps them; an empty
+     * name or an unknown account is refused (`invalid`) and nothing is made. It is not
+     * shown: `switch_space` to it. Disk.
+     */
+    func makeSpace(firstName: String, name: String, icon: String?, color: String?, accountIds: [String]) throws  -> String
     
     /**
      * Moves a Space to another place in the switcher: `to` is its place after the move (0
@@ -2879,8 +2890,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     
     /**
      * Deletes a Space (no mail is touched): its accounts go to the first Space left, which
-     * is shown if it was. Down to one, there are no Spaces any more and every account is
-     * listed again. Disk.
+     * is shown if it was. With the last one, there are no Spaces any more and every account
+     * is listed again. Disk.
      */
     func removeSpace(spaceId: String) throws 
     
@@ -2903,8 +2914,8 @@ public protocol EngineProtocol: AnyObject, Sendable {
     func spaceDefaultAccount()  -> String?
     
     /**
-     * The Spaces, in the order the switcher shows them; empty while there are fewer than
-     * two (every account is then in the one implicit Space). Memory only.
+     * The Spaces, in the order the switcher shows them; empty while there are none (every
+     * account is then in the one implicit Space). One alone holds every account. Memory only.
      */
     func spaces()  -> [Space]
     
@@ -4004,7 +4015,8 @@ open func cancelSignIn(requestId: String)  {try! rustCall() {
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. With `Preferences::deduplicate_mail` on, an email that another account's
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
      * notification named, or that was read there, is not named again. Mail that waits in the
      * Screener (`set_screener`) is not named nor counted. Network.
      */
@@ -6593,7 +6605,7 @@ open func activeSpace() -> String  {
     /**
      * Makes a Space at the end and returns its id. With no Spaces yet, a first one named
      * `first_name` ("Personal", in the app's language) is made before it, holding every
-     * account, so there are two. The name is kept as one line of at most
+     * account, so there are two (`make_space` places accounts too). The name is kept as one line of at most
      * `space_name_chars()`, trimmed; an empty one is refused (`invalid`). `icon` is the
      * app's name for it (`None`: the name's first letter); a `color` that is not one of
      * `color_palette()`'s is taken as `None`. It is not shown: `switch_space` to it. Disk.
@@ -6607,6 +6619,28 @@ open func addSpace(firstName: String, name: String, icon: String?, color: String
         FfiConverterString.lower(name),
         FfiConverterOptionString.lower(icon),
         FfiConverterOptionString.lower(color),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * New Space: makes one at the end with these accounts in it, and returns its id. With no
+     * Spaces yet, the accounts left out go in a first one named `first_name` ("Personal", in
+     * the app's language), with the icon "house"; when none is left out, the new Space
+     * stands alone. The name, icon and colour are kept as `add_space` keeps them; an empty
+     * name or an unknown account is refused (`invalid`) and nothing is made. It is not
+     * shown: `switch_space` to it. Disk.
+     */
+open func makeSpace(firstName: String, name: String, icon: String?, color: String?, accountIds: [String])throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNimbraError_lift) {
+        uniffiCallStatus in
+    uniffi_nimbra_ffi_fn_method_engine_make_space(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(firstName),
+        FfiConverterString.lower(name),
+        FfiConverterOptionString.lower(icon),
+        FfiConverterOptionString.lower(color),
+        FfiConverterSequenceString.lower(accountIds),uniffiCallStatus
     )
 })
 }
@@ -6642,8 +6676,8 @@ open func muteSpace(spaceId: String, muted: Bool)throws   {try rustCallWithError
     
     /**
      * Deletes a Space (no mail is touched): its accounts go to the first Space left, which
-     * is shown if it was. Down to one, there are no Spaces any more and every account is
-     * listed again. Disk.
+     * is shown if it was. With the last one, there are no Spaces any more and every account
+     * is listed again. Disk.
      */
 open func removeSpace(spaceId: String)throws   {try rustCallWithError(FfiConverterTypeNimbraError_lift) {
         uniffiCallStatus in
@@ -6695,8 +6729,8 @@ open func spaceDefaultAccount() -> String?  {
 }
     
     /**
-     * The Spaces, in the order the switcher shows them; empty while there are fewer than
-     * two (every account is then in the one implicit Space). Memory only.
+     * The Spaces, in the order the switcher shows them; empty while there are none (every
+     * account is then in the one implicit Space). One alone holds every account. Memory only.
      */
 open func spaces() -> [Space]  {
     return try!  FfiConverterSequenceTypeSpace.lift(try! rustCall() {
@@ -9043,7 +9077,7 @@ public struct BackupReview: Equatable, Hashable {
     public var missing: [String]
     /**
      * How many Spaces the file brings, replacing the device's ("Its 3 Spaces replace
-     * yours."); 0 when it has fewer than two, and the device's are left as they are.
+     * yours."); 0 when it has none, and the device's are left as they are.
      */
     public var spaces: UInt32
     /**
@@ -9092,7 +9126,7 @@ public struct BackupReview: Equatable, Hashable {
          */missing: [String], 
         /**
          * How many Spaces the file brings, replacing the device's ("Its 3 Spaces replace
-         * yours."); 0 when it has fewer than two, and the device's are left as they are.
+         * yours."); 0 when it has none, and the device's are left as they are.
          */spaces: UInt32 = UInt32(0), 
         /**
          * How many of the file's notes cannot be read (damaged, or another version's): they are
@@ -24321,7 +24355,8 @@ public func mentionsAttachment(written: String, language: String) -> String?  {
 /**
  * The sign-in or verification code a message gives, for a card with Copy code under the
  * subject, as the Mac shows it for a conversation's latest message (`subject` is the
- * conversation's): 4 to 8 digits it names as a code, in any language Nimbra speaks. `None`
+ * conversation's): 4 to 8 digits, or 6 to 8 capital letters
+ * and digits ("4F7A92C1"), it names as a code, in any language Nimbra speaks. `None`
  * when it gives none or two different ones, and always for a message in Spam, one that
  * failed its sender check (`Authenticity::Fail`) and the account's own. Copy it only when
  * the user taps. Leave the card out while Spam or Drafts is shown. Read here: nothing is
@@ -24571,7 +24606,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_func_mentions_attachment() != 59349) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_func_sign_in_code() != 36421) {
+    if (uniffi_nimbra_ffi_checksum_func_sign_in_code() != 7274) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_func_split_quoted_html() != 20268) {
@@ -24757,7 +24792,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_cancel_sign_in() != 46164) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() != 49560) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() != 19880) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_chosen_account_picture() != 17557) {
@@ -25222,7 +25257,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_active_space() != 15915) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_add_space() != 7382) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_add_space() != 43122) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nimbra_ffi_checksum_method_engine_make_space() != 15034) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_move_space() != 64742) {
@@ -25231,7 +25269,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_mute_space() != 62980) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_remove_space() != 42496) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_remove_space() != 63433) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_set_account_space() != 45364) {
@@ -25243,7 +25281,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nimbra_ffi_checksum_method_engine_space_default_account() != 19507) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nimbra_ffi_checksum_method_engine_spaces() != 55571) {
+    if (uniffi_nimbra_ffi_checksum_method_engine_spaces() != 8312) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nimbra_ffi_checksum_method_engine_switch_space() != 58112) {

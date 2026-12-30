@@ -1315,6 +1315,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_add_space(
     ): Int
+    external fun uniffi_nimbra_ffi_checksum_method_engine_make_space(
+    ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_move_space(
     ): Int
     external fun uniffi_nimbra_ffi_checksum_method_engine_mute_space(
@@ -1862,6 +1864,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_add_space(`ptr`: Long,`firstName`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`icon`: RustBuffer.ByValue,`color`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_nimbra_ffi_fn_method_engine_make_space(`ptr`: Long,`firstName`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`icon`: RustBuffer.ByValue,`color`: RustBuffer.ByValue,`accountIds`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_nimbra_ffi_fn_method_engine_move_space(`ptr`: Long,`spaceId`: RustBuffer.ByValue,`to`: Int,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_nimbra_ffi_fn_method_engine_mute_space(`ptr`: Long,`spaceId`: RustBuffer.ByValue,`muted`: Byte,uniffi_out_err: Pointer, 
@@ -2323,7 +2327,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_func_mentions_attachment() and 0xFFFF) != 59349) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_func_sign_in_code() and 0xFFFF) != 36421) {
+    if ((lib.uniffi_nimbra_ffi_checksum_func_sign_in_code() and 0xFFFF) != 7274) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_func_split_quoted_html() and 0xFFFF) != 20268) {
@@ -2509,7 +2513,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_cancel_sign_in() and 0xFFFF) != 46164) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() and 0xFFFF) != 49560) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_check_for_changes() and 0xFFFF) != 19880) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_chosen_account_picture() and 0xFFFF) != 17557) {
@@ -2974,7 +2978,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_active_space() and 0xFFFF) != 15915) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_add_space() and 0xFFFF) != 7382) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_add_space() and 0xFFFF) != 43122) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_make_space() and 0xFFFF) != 15034) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_move_space() and 0xFFFF) != 64742) {
@@ -2983,7 +2990,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_mute_space() and 0xFFFF) != 62980) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_remove_space() and 0xFFFF) != 42496) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_remove_space() and 0xFFFF) != 63433) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_set_account_space() and 0xFFFF) != 45364) {
@@ -2995,7 +3002,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_space_default_account() and 0xFFFF) != 19507) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_spaces() and 0xFFFF) != 55571) {
+    if ((lib.uniffi_nimbra_ffi_checksum_method_engine_spaces() and 0xFFFF) != 8312) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nimbra_ffi_checksum_method_engine_switch_space() and 0xFFFF) != 58112) {
@@ -4824,7 +4831,8 @@ public interface EngineInterface {
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. With `Preferences::deduplicate_mail` on, an email that another account's
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
      * notification named, or that was read there, is not named again. Mail that waits in the
      * Screener (`set_screener`) is not named nor counted. Network.
      */
@@ -6088,12 +6096,22 @@ public interface EngineInterface {
     /**
      * Makes a Space at the end and returns its id. With no Spaces yet, a first one named
      * `first_name` ("Personal", in the app's language) is made before it, holding every
-     * account, so there are two. The name is kept as one line of at most
+     * account, so there are two (`make_space` places accounts too). The name is kept as one line of at most
      * `space_name_chars()`, trimmed; an empty one is refused (`invalid`). `icon` is the
      * app's name for it (`None`: the name's first letter); a `color` that is not one of
      * `color_palette()`'s is taken as `None`. It is not shown: `switch_space` to it. Disk.
      */
     fun `addSpace`(`firstName`: kotlin.String, `name`: kotlin.String, `icon`: kotlin.String?, `color`: kotlin.String?): kotlin.String
+    
+    /**
+     * New Space: makes one at the end with these accounts in it, and returns its id. With no
+     * Spaces yet, the accounts left out go in a first one named `first_name` ("Personal", in
+     * the app's language), with the icon "house"; when none is left out, the new Space
+     * stands alone. The name, icon and colour are kept as `add_space` keeps them; an empty
+     * name or an unknown account is refused (`invalid`) and nothing is made. It is not
+     * shown: `switch_space` to it. Disk.
+     */
+    fun `makeSpace`(`firstName`: kotlin.String, `name`: kotlin.String, `icon`: kotlin.String?, `color`: kotlin.String?, `accountIds`: List<kotlin.String>): kotlin.String
     
     /**
      * Moves a Space to another place in the switcher: `to` is its place after the move (0
@@ -6110,8 +6128,8 @@ public interface EngineInterface {
     
     /**
      * Deletes a Space (no mail is touched): its accounts go to the first Space left, which
-     * is shown if it was. Down to one, there are no Spaces any more and every account is
-     * listed again. Disk.
+     * is shown if it was. With the last one, there are no Spaces any more and every account
+     * is listed again. Disk.
      */
     fun `removeSpace`(`spaceId`: kotlin.String)
     
@@ -6134,8 +6152,8 @@ public interface EngineInterface {
     fun `spaceDefaultAccount`(): kotlin.String?
     
     /**
-     * The Spaces, in the order the switcher shows them; empty while there are fewer than
-     * two (every account is then in the one implicit Space). Memory only.
+     * The Spaces, in the order the switcher shows them; empty while there are none (every
+     * account is then in the one implicit Space). One alone holds every account. Memory only.
      */
     fun `spaces`(): List<Space>
     
@@ -7539,7 +7557,8 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
      * read) is put away. `SyncResult::notify` is false for an account muted on its own
      * (`mute_account`) or in a muted Space, and for one turned off. For an account that
      * notifies only about important mail (`set_important_only`), only that is named and
-     * counted. With `Preferences::deduplicate_mail` on, an email that another account's
+     * counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+     * too. With `Preferences::deduplicate_mail` on, an email that another account's
      * notification named, or that was read there, is not named again. Mail that waits in the
      * Screener (`set_screener`) is not named nor counted. Network.
      */
@@ -10885,7 +10904,7 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     /**
      * Makes a Space at the end and returns its id. With no Spaces yet, a first one named
      * `first_name` ("Personal", in the app's language) is made before it, holding every
-     * account, so there are two. The name is kept as one line of at most
+     * account, so there are two (`make_space` places accounts too). The name is kept as one line of at most
      * `space_name_chars()`, trimmed; an empty one is refused (`invalid`). `icon` is the
      * app's name for it (`None`: the name's first letter); a `color` that is not one of
      * `color_palette()`'s is taken as `None`. It is not shown: `switch_space` to it. Disk.
@@ -10901,6 +10920,33 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
         FfiConverterString.lower(`name`),
         FfiConverterOptionalString.lower(`icon`),
         FfiConverterOptionalString.lower(`color`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * New Space: makes one at the end with these accounts in it, and returns its id. With no
+     * Spaces yet, the accounts left out go in a first one named `first_name` ("Personal", in
+     * the app's language), with the icon "house"; when none is left out, the new Space
+     * stands alone. The name, icon and colour are kept as `add_space` keeps them; an empty
+     * name or an unknown account is refused (`invalid`) and nothing is made. It is not
+     * shown: `switch_space` to it. Disk.
+     */
+    @Throws(NimbraException::class)override fun `makeSpace`(`firstName`: kotlin.String, `name`: kotlin.String, `icon`: kotlin.String?, `color`: kotlin.String?, `accountIds`: List<kotlin.String>): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NimbraException) { _status ->
+    UniffiLib.uniffi_nimbra_ffi_fn_method_engine_make_space(
+        it,
+        
+        FfiConverterString.lower(`firstName`),
+        FfiConverterString.lower(`name`),
+        FfiConverterOptionalString.lower(`icon`),
+        FfiConverterOptionalString.lower(`color`),
+        FfiConverterSequenceString.lower(`accountIds`),_status)
 }
     }
     )
@@ -10949,8 +10995,8 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
     
     /**
      * Deletes a Space (no mail is touched): its accounts go to the first Space left, which
-     * is shown if it was. Down to one, there are no Spaces any more and every account is
-     * listed again. Disk.
+     * is shown if it was. With the last one, there are no Spaces any more and every account
+     * is listed again. Disk.
      */
     @Throws(NimbraException::class)override fun `removeSpace`(`spaceId`: kotlin.String)
         = 
@@ -11020,8 +11066,8 @@ open class Engine: Disposable, AutoCloseable, EngineInterface
 
     
     /**
-     * The Spaces, in the order the switcher shows them; empty while there are fewer than
-     * two (every account is then in the one implicit Space). Memory only.
+     * The Spaces, in the order the switcher shows them; empty while there are none (every
+     * account is then in the one implicit Space). One alone holds every account. Memory only.
      */override fun `spaces`(): List<Space> {
             return FfiConverterSequenceTypeSpace.lift(
     callWithHandle {
@@ -13907,7 +13953,7 @@ data class BackupReview (
     , 
     /**
      * How many Spaces the file brings, replacing the device's ("Its 3 Spaces replace
-     * yours."); 0 when it has fewer than two, and the device's are left as they are.
+     * yours."); 0 when it has none, and the device's are left as they are.
      */
     var `spaces`: kotlin.UInt = 0u 
     , 
@@ -27239,7 +27285,8 @@ public object FfiConverterSequenceOptionalTypeThreadRow: FfiConverterRustBuffer<
         /**
          * The sign-in or verification code a message gives, for a card with Copy code under the
          * subject, as the Mac shows it for a conversation's latest message (`subject` is the
-         * conversation's): 4 to 8 digits it names as a code, in any language Nimbra speaks. `None`
+         * conversation's): 4 to 8 digits, or 6 to 8 capital letters
+         * and digits ("4F7A92C1"), it names as a code, in any language Nimbra speaks. `None`
          * when it gives none or two different ones, and always for a message in Spam, one that
          * failed its sender check (`Authenticity::Fail`) and the account's own. Copy it only when
          * the user taps. Leave the card out while Spam or Drafts is shown. Read here: nothing is

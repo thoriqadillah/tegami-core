@@ -62,6 +62,9 @@ struct Book {
     /// A choice of theirs, not something learnt: kept when the rest is forgotten.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     chosen: HashMap<String, crate::sorting::Category>,
+    /// The domains genuine mail comes from and the user writes to (`scam`).
+    #[serde(default)]
+    senders: crate::scam::Senders,
 }
 
 impl Default for Book {
@@ -72,6 +75,7 @@ impl Default for Book {
             sent_scan: Scan::default(),
             received_scan: Scan::default(),
             chosen: HashMap::new(),
+            senders: crate::scam::Senders::default(),
         }
     }
 }
@@ -160,6 +164,7 @@ impl Book {
         if met.sent {
             for person in others {
                 changed |= self.note(person, false, Kind::Sent, met.timestamp_ms, &mine);
+                changed |= self.senders.wrote(&person.address);
             }
         } else {
             let from = std::iter::once((&met.from, false));
@@ -219,6 +224,7 @@ impl Book {
         for (address, category) in &other.chosen {
             self.chosen.insert(address.clone(), *category);
         }
+        self.senders.merge(&other.senders);
     }
 }
 
@@ -518,6 +524,7 @@ impl Contacts {
         let mut saved = match kept {
             Some(book) if book.version < BOOK_VERSION => Book {
                 chosen: book.chosen,
+                senders: book.senders,
                 ..Book::default()
             },
             kept => kept.unwrap_or_default(),
@@ -528,7 +535,7 @@ impl Contacts {
             return;
         }
         // Anything learnt before the store was open joins what it kept.
-        let learnt = !state.book.people.is_empty();
+        let learnt = !state.book.people.is_empty() || !state.book.senders.is_empty();
         saved.merge(&state.book);
         state.book = saved;
         state.store = Some(store.clone());
@@ -555,6 +562,7 @@ impl Contacts {
         let mut state = self.state.lock().unwrap();
         state.book = Book {
             chosen: std::mem::take(&mut state.book.chosen),
+            senders: std::mem::take(&mut state.book.senders).forget(),
             ..Book::default()
         };
         Self::save(&mut state);
@@ -610,6 +618,70 @@ impl Contacts {
         drop(state);
         if wrote {
             self.moved();
+        }
+    }
+
+    /// Notes genuine mail (DMARC passed) from each address, at its time (`scam::Senders`).
+    fn heard<'a>(&self, from: impl IntoIterator<Item = (&'a str, i64)>) {
+        let mut state = self.state.lock().unwrap();
+        let mut changed = false;
+        for (address, at) in from {
+            changed |= state.book.senders.heard(address, at);
+        }
+        if changed {
+            state.unsaved = true;
+            if state.saved.is_none_or(|at| at.elapsed() >= SAVED_EVERY) {
+                Self::save(&mut state);
+            }
+        }
+    }
+
+    /// What the account's mail says of its senders, for the scam checks.
+    pub fn senders(&self) -> crate::scam::Senders {
+        let state = self.state.lock().unwrap();
+        let mut senders = state.book.senders.clone();
+        senders.set_own(&state.me);
+        senders.set_people(
+            state
+                .book
+                .people
+                .iter()
+                .filter(|(_, known)| !known.sent.is_empty())
+                .map(|(address, known)| (known.name.as_str(), address.as_str())),
+        );
+        senders
+    }
+
+    /// Trusts a sender from now on (`scam::Senders::trust`).
+    pub fn trust_sender(&self, address: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.book.senders.trust(address);
+        Self::save(&mut state);
+    }
+
+    /// Learns from mail kept before senders were (`scam::Senders::learn_kept`).
+    pub fn learn_kept(&self, kept: &crate::scam::Kept) {
+        let mut state = self.state.lock().unwrap();
+        state.book.senders.learn_kept(kept);
+        Self::save(&mut state);
+    }
+
+    /// Notes a sender reported as phishing (`scam::Senders::report`), unless the message was
+    /// forged: the domain it names is then the victim's.
+    pub fn report_sender(&self, address: &str, authenticity: mail::Authenticity) {
+        if authenticity == mail::Authenticity::Fail {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.book.senders.report(address);
+        Self::save(&mut state);
+    }
+
+    /// Takes that back (`scam::Senders::unreport`).
+    pub fn unreport_sender(&self, address: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.book.senders.unreport(address) {
+            Self::save(&mut state);
         }
     }
 
@@ -770,7 +842,8 @@ pub fn wrap_sharing<P: Provider + 'static>(inner: P, contacts: Arc<Contacts>) ->
 
 impl<P: Provider> Learning<P> {
     /// Learns from list rows: each message's people, but not a draft's (it was not sent).
-    fn rows(&self, rows: &[Summary]) {
+    /// `recipient`: the rows name who the user wrote to (Sent, Drafts), not who wrote.
+    fn rows(&self, rows: &[Summary], recipient: bool) {
         let mets: Vec<Met> = rows
             .iter()
             .flat_map(|row| {
@@ -784,6 +857,20 @@ impl<P: Provider> Learning<P> {
             })
             .collect();
         self.contacts.learn(&mets);
+        if recipient {
+            return;
+        }
+        self.contacts.heard(
+            rows.iter()
+                .filter(|row| {
+                    row.brand_domain.is_some()
+                        || crate::scam::teaches(&row.sender_address, row.authenticity, row.proof)
+                })
+                .filter(|row| !row.labels.iter().any(|l| l == "SPAM"))
+                // By when the server took it in: the message's own date is the sender's to
+                // write, and three mails of one afternoon could claim weeks.
+                .filter_map(|row| Some((row.sender_address.as_str(), row.arrived_ms?))),
+        );
     }
 }
 
@@ -813,6 +900,9 @@ impl<P: Provider> Provider for Learning<P> {
         self.inner.forget_rows();
         self.contacts.forget();
     }
+    fn threads_now(&self, ids: &[String]) -> HashMap<String, String> {
+        self.inner.threads_now(ids)
+    }
     fn keep_rows_in(&self, store: &Arc<Store>) {
         self.inner.keep_rows_in(store);
         self.contacts.attach(store);
@@ -825,6 +915,21 @@ impl<P: Provider> Provider for Learning<P> {
     }
     fn chosen_category(&self, address: &str) -> Option<crate::sorting::Category> {
         crate::sorting::Knows::chosen(&*self.contacts, address)
+    }
+    fn senders(&self) -> crate::scam::Senders {
+        self.contacts.senders()
+    }
+    fn trust_sender(&self, address: &str) {
+        self.contacts.trust_sender(address);
+    }
+    fn report_sender(&self, address: &str, authenticity: mail::Authenticity) {
+        self.contacts.report_sender(address, authenticity);
+    }
+    fn unreport_sender(&self, address: &str) {
+        self.contacts.unreport_sender(address);
+    }
+    fn learn_kept(&self, kept: &crate::scam::Kept) {
+        self.contacts.learn_kept(kept);
     }
     fn choose_category(&self, address: &str, category: Option<crate::sorting::Category>) {
         self.contacts.choose(address, category);
@@ -852,7 +957,7 @@ impl<P: Provider> Provider for Learning<P> {
         let listed = self.inner.threads_page(view, label_id, limit, page)?;
         // Not the Spam folder's: whoever is in it is not someone to suggest.
         if view != View::Spam {
-            self.rows(&listed.0);
+            self.rows(&listed.0, matches!(view.base(), View::Sent | View::Drafts));
         }
         Ok(listed)
     }
@@ -874,7 +979,7 @@ impl<P: Provider> Provider for Learning<P> {
     ) -> Result<(Vec<Summary>, Option<String>)> {
         let listed = self.inner.messages_page(view, label_id, limit, page)?;
         if view != View::Spam {
-            self.rows(&listed.0);
+            self.rows(&listed.0, matches!(view.base(), View::Sent | View::Drafts));
         }
         Ok(listed)
     }
@@ -917,7 +1022,7 @@ impl<P: Provider> Provider for Learning<P> {
     fn summary(&self, id: &str, recipient: bool) -> Result<Summary> {
         let row = self.inner.summary(id, recipient)?;
         if !row.labels.iter().any(|l| l == "SPAM") {
-            self.rows(std::slice::from_ref(&row));
+            self.rows(std::slice::from_ref(&row), recipient);
         }
         Ok(row)
     }
@@ -930,7 +1035,7 @@ impl<P: Provider> Provider for Learning<P> {
             .cloned()
             .collect();
         if !learnt.is_empty() {
-            self.rows(&learnt);
+            self.rows(&learnt, recipient);
         }
         Ok(rows)
     }
@@ -1025,8 +1130,8 @@ impl<P: Provider> Provider for Learning<P> {
     fn folders_only(&self) -> bool {
         self.inner.folders_only()
     }
-    fn done_is_archive(&self) -> bool {
-        self.inner.done_is_archive()
+    fn done_label(&self) -> Option<String> {
+        self.inner.done_label()
     }
     fn keeps_tags(&self) -> bool {
         self.inner.keeps_tags()
@@ -1306,6 +1411,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_sender_is_heard_when_their_mail_arrived_not_when_they_say() {
+        let client = Learning {
+            inner: Fake::default(),
+            contacts: Arc::new(Contacts::new("me@example.com")),
+        };
+        let mut row = row();
+        row.sender_address = "x@verify-shopify.com".into();
+        row.authenticity = mail::Authenticity::Pass;
+        // Three mails of one afternoon, dated weeks apart; one without its arrival.
+        for written in [0, 10, 20] {
+            row.timestamp_ms = written * DAY;
+            row.arrived_ms = Some(20 * DAY);
+            client.rows(std::slice::from_ref(&row), false);
+        }
+        let once = client.contacts.senders();
+        row.arrived_ms = None;
+        client.rows(std::slice::from_ref(&row), false);
+        // A row of Drafts or Sent names who is written to.
+        row.arrived_ms = Some(40 * DAY);
+        client.rows(std::slice::from_ref(&row), true);
+        assert!(client.contacts.senders() == once);
+        let mut expected = crate::scam::Senders::default();
+        expected.heard("x@verify-shopify.com", 20 * DAY);
+        expected.set_own(&["me@example.com".into()]);
+        assert!(once == expected);
+    }
+
+    /// Where the provider writes no DMARC result, DKIM or SPF passing for the sender's own
+    /// organisation is what makes mail count (`scam::teaches`); never mail that failed.
+    #[test]
+    fn mail_the_provider_proves_teaches_without_a_dmarc_result() {
+        let heard = |authenticity, proof| {
+            let client = Learning {
+                inner: Fake::default(),
+                contacts: Arc::new(Contacts::new("me@example.com")),
+            };
+            let mut row = row();
+            row.sender_address = "info@news.shop.com".into();
+            row.authenticity = authenticity;
+            row.proof = proof;
+            row.arrived_ms = Some(20 * DAY);
+            let before = client.contacts.senders();
+            client.rows(std::slice::from_ref(&row), false);
+            client.contacts.senders() != before
+        };
+        use mail::{Authenticity, Proof};
+        assert!(heard(Authenticity::Unknown, Proof::Sender));
+        assert!(heard(Authenticity::Pass, Proof::Unread));
+        assert!(!heard(Authenticity::Unknown, Proof::Elsewhere));
+        assert!(!heard(Authenticity::Unknown, Proof::Unread));
+        assert!(!heard(Authenticity::Fail, Proof::Sender));
+    }
+
+    #[test]
+    fn reporting_a_forged_message_leaves_the_real_sender_alone() {
+        let contacts = Contacts::new("me@example.com");
+        let before = contacts.senders();
+        contacts.report_sender("alerts@mybank.com", mail::Authenticity::Fail);
+        assert!(contacts.senders() == before);
+        contacts.report_sender("alerts@mybank.com", mail::Authenticity::Pass);
+        assert!(contacts.senders() != before);
+    }
+
     /// A thread of a message from Ana and a draft of a reply to Bo.
     fn row() -> Summary {
         Summary {
@@ -1314,6 +1483,7 @@ mod tests {
             sender_address: String::new(),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,

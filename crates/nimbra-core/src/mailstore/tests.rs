@@ -7,6 +7,8 @@ use crate::listing::Meta;
 use crate::mail::{Change, Changes, Provider};
 use crate::testing::{EXPIRED, Fake};
 
+mod keeping;
+
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
 /// Threads at these times, in milliseconds after a day ago (inside any window).
@@ -60,6 +62,15 @@ fn remove_db(db: &MailStore) {
     if let Some(dir) = db.path().parent() {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// Counted, every allocation of every account's database waits on one mutex.
+#[test]
+fn sqlite_does_not_count_its_memory() {
+    let db = MailStore::temp();
+    // SAFETY: reads one number, and takes nothing.
+    assert_eq!(unsafe { rusqlite::ffi::sqlite3_memory_used() }, 0);
+    std::fs::remove_dir_all(db.path().parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -188,6 +199,26 @@ fn an_open_error_leaves_the_sidecars_alone() {
 }
 
 #[test]
+fn a_kept_statement_is_not_compiled_again_for_each_thread() {
+    fn again(db: &Connection) -> Result<i32> {
+        let sql = "SELECT t.id, c.data FROM threads t LEFT JOIN contents c ON c.thread = t.rowid
+                   WHERE t.id = ?1";
+        for n in 0..10 {
+            db.prepare_cached(sql)?
+                .query_row([format!("thread-{n}")], |_| Ok(()))
+                .optional()?;
+        }
+        Ok(db
+            .prepare_cached(sql)?
+            .get_status(rusqlite::StatementStatus::RePrepare))
+    }
+    let db = MailStore::temp();
+    assert_eq!(db.read(again).unwrap(), 0);
+    assert_eq!(db.write(|tx| again(tx)).unwrap(), 0);
+    remove_db(&db);
+}
+
+#[test]
 fn a_database_with_another_key_starts_afresh() {
     let db = MailStore::temp();
     let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
@@ -299,6 +330,90 @@ fn a_change_reaches_every_kept_mailbox() {
     let a = db.thread("a").unwrap().unwrap();
     assert!(!a.unread);
     assert!(db.thread("c").unwrap().is_none());
+    assert_eq!(db.history().unwrap().as_deref(), Some("2"));
+    remove_db(&db);
+}
+
+/// More changed than one check has the time for: each goes on where the one before stopped,
+/// reading again only what changed since.
+#[test]
+fn a_sync_cut_short_goes_on_where_it_stopped() {
+    let db = MailStore::temp();
+    let fake = inbox(25);
+    page(&*fake, &db, View::Inbox, None, None, 50).unwrap();
+    let all: Vec<String> = (0..25).map(|n| format!("t{n}")).collect();
+    let say = |text: &str| {
+        for thread in fake.threads.lock().unwrap().iter_mut() {
+            thread.snippet = text.into();
+        }
+    };
+    let feed = |latest: &str| {
+        *fake.changes.lock().unwrap() = Changes {
+            latest: latest.into(),
+            threads: all.clone(),
+            new_unread_inbox: vec!["t0".into()],
+            ..Default::default()
+        };
+        fake.summaries_read.lock().unwrap().clear();
+    };
+    let kept = |id: &str| db.thread(id).unwrap().unwrap().preview().to_string();
+    let due = || db.value::<network::SyncDue>(SYNC_DUE).unwrap();
+    say("second");
+    feed("2");
+    fake.summaries_left
+        .store(network::SYNC_STEP + 3, Ordering::SeqCst);
+    assert!(sync(&*fake, &db, &[]).is_err());
+    // The first step is kept, and the feed's point is not moved.
+    assert_eq!(kept("t3"), "second");
+    assert_ne!(kept("t12"), "second");
+    assert_eq!(db.history().unwrap().as_deref(), Some("1"));
+    let left = due().unwrap();
+    assert_eq!((left.read_to.as_str(), left.read.len()), ("2", 10));
+
+    // t3 changed again since, and t4 is gone.
+    say("third");
+    fake.threads.lock().unwrap().retain(|t| t.id != "t4");
+    feed("3");
+    let since = Changes {
+        latest: "4".into(),
+        threads: vec!["t3".into(), "t4".into()],
+        ..Default::default()
+    };
+    fake.changes_since.lock().unwrap().insert("2".into(), since);
+    fake.summaries_left.store(usize::MAX, Ordering::SeqCst);
+    let synced = sync(&*fake, &db, &[]).unwrap();
+    let read = fake.summaries_read.lock().unwrap().clone();
+    let mut again = vec!["t3".to_string(), "t4".to_string()];
+    again.extend(all[10..].iter().cloned());
+    assert_eq!(read, again);
+    assert_eq!((kept("t3"), kept("t24")), ("third".into(), "third".into()));
+    assert_eq!(kept("t0"), "second", "not said to have changed since");
+    assert!(db.thread("t4").unwrap().is_none());
+    // The app is told of all of it, once.
+    assert_eq!((synced.changed.len(), synced.gone), (24, vec!["t4".into()]));
+    assert_eq!(synced.new_unread_inbox, ["t0"]);
+    assert_eq!(db.history().unwrap().as_deref(), Some("4"));
+    assert!(due().is_none());
+    remove_db(&db);
+}
+
+/// The feed cannot say what changed since the cut: all of it is read again.
+#[test]
+fn a_sync_cut_short_reads_all_again_when_its_point_expired() {
+    let db = MailStore::temp();
+    let fake = inbox(12);
+    page(&*fake, &db, View::Inbox, None, None, 50).unwrap();
+    let due = network::SyncDue {
+        point: "1".into(),
+        read_to: EXPIRED.into(),
+        read: [("t0".to_string(), false)].into(),
+    };
+    db.write(move |tx| set_value(tx, SYNC_DUE, &due)).unwrap();
+    changed(&fake, &["t0", "t1"]);
+    let synced = sync(&*fake, &db, &[]).unwrap();
+    assert_eq!(synced.changed, ["t0", "t1"]);
+    assert_eq!(*fake.summaries_read.lock().unwrap(), ["t0", "t1"]);
+    assert!(!synced.relisted);
     assert_eq!(db.history().unwrap().as_deref(), Some("2"));
     remove_db(&db);
 }
@@ -503,6 +618,52 @@ fn sent_names_the_recipient_and_the_inbox_the_sender() {
     assert_eq!(sent.rows[0].sender, "Recipient");
     let inbox = db.page(View::Inbox, None, None, 10).unwrap();
     assert_eq!(inbox.rows[0].sender, "Sender a");
+    remove_db(&db);
+}
+
+/// What the scam checks learn from mail kept already: who genuine mail came from, and who
+/// the user wrote to, in Sent or in a conversation of theirs.
+#[test]
+fn kept_mail_tells_who_wrote_and_who_was_written_to() {
+    let person = |address: &str| mail::Person {
+        name: String::new(),
+        address: address.into(),
+    };
+    let me = "me@example.com";
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("sent", &["SENT"], 4_000),
+        ("proven", &["INBOX"], 3_000),
+        ("unproven", &["INBOX"], 2_000),
+        ("answered", &["INBOX", "SENT"], 1_000),
+        ("forged", &["INBOX"], 500),
+    ]);
+    for thread in fake.threads.lock().unwrap().iter_mut() {
+        let (from, to, authenticity) = match thread.id.as_str() {
+            "sent" => (me, "Ben@Globex.com", mail::Authenticity::Pass),
+            "proven" => ("news@acme.com", me, mail::Authenticity::Pass),
+            "unproven" => ("news@initech.com", me, mail::Authenticity::Fail),
+            "answered" => (me, "cleo@umbrella.com", mail::Authenticity::Fail),
+            _ => (me, "dan@hooli.com", mail::Authenticity::Fail),
+        };
+        thread.sender_address = from.into();
+        thread.authenticity = authenticity;
+        thread.arrived_ms = Some(thread.timestamp_ms);
+        thread.people = vec![mail::Met {
+            from: person(from),
+            to: vec![person(to)],
+            sent: thread.labels.iter().any(|l| l == "SENT"),
+            timestamp_ms: thread.timestamp_ms,
+            ..Default::default()
+        }];
+    }
+    for view in [View::Inbox, View::Sent] {
+        page(&*fake, &db, view, None, None, 10).unwrap();
+    }
+    let kept = crate::scam::kept(&db, &[me.into()], &[View::Inbox], 100).unwrap();
+    let heard: Vec<_> = kept.heard.iter().map(|(from, _)| from.as_str()).collect();
+    assert_eq!(heard, ["news@acme.com"]);
+    assert_eq!(kept.wrote, ["ben@globex.com", "cleo@umbrella.com"]);
     remove_db(&db);
 }
 
@@ -812,6 +973,39 @@ fn messages_kept_under_the_old_html_limits_are_fetched_again_once() {
     drop(db);
     let db = reopen();
     assert!(loaded(&db, "plain"));
+    remove_db(&db);
+}
+
+#[test]
+fn mail_kept_with_a_picture_left_out_is_fetched_again_once() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("plain", &["INBOX"], 1_000), ("cid", &["INBOX"], 2_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    keep_with(&db, &fake, "plain", None);
+    keep_with(&db, &fake, "cid", Some("<img src=\"cid:header\">"));
+    // Kept before the mark, as by an earlier version.
+    db.write(|tx| {
+        tx.execute(
+            "DELETE FROM state WHERE key = ?1",
+            params![PICTURES_BY_BYTES],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let path = db.path().to_path_buf();
+    db.close();
+    drop(db);
+    let reopen = || MailStore::open_at(&path, DbKey::from_bytes([3; 32])).unwrap();
+    let loaded = |db: &MailStore, id: &str| db.thread(id).unwrap().unwrap().loaded;
+    let db = reopen();
+    assert!(loaded(&db, "plain"));
+    assert!(!loaded(&db, "cid"));
+    // Once only: one whose picture can't be shown stays kept.
+    keep_with(&db, &fake, "cid", Some("<img src=\"cid:header\">"));
+    db.close();
+    drop(db);
+    let db = reopen();
+    assert!(loaded(&db, "cid"));
     remove_db(&db);
 }
 
@@ -2174,13 +2368,13 @@ fn held_writer(db: &MailStore) -> std::sync::mpsc::Sender<()> {
 
 #[test]
 fn label_changes_waiting_together_go_in_one_write_up_to_the_next_other_one() {
-    let (sender, jobs) = std::sync::mpsc::channel::<Queued>();
+    let jobs = Lanes::<Queued>::new();
     let relabel = |n: usize| Relabel {
         id: n.to_string(),
         add: Vec::new(),
         remove: Vec::new(),
     };
-    let hand_over = |job: Job| sender.send((job, Location::caller())).unwrap();
+    let hand_over = |job: Job| assert!(jobs.hand_over(Lane::Main, (job, Location::caller())));
     let names = |relabels: &[Relabel]| -> Vec<usize> {
         relabels.iter().map(|r| r.id.parse().unwrap()).collect()
     };
@@ -2190,18 +2384,21 @@ fn label_changes_waiting_together_go_in_one_write_up_to_the_next_other_one() {
     }
     hand_over(Job::Alone(Box::new(|_| ())));
     hand_over(Job::Relabel(relabel(most + 3)));
-    let (first, next) = waiting_with(relabel(0), &jobs);
+    let next = || match jobs.next(Duration::ZERO) {
+        Next::Job(Lane::Main, (job, _)) => job,
+        _ => panic!("a write is waiting"),
+    };
+    let first = waiting_with(relabel(0), &jobs);
     assert_eq!(names(&first), (0..most).collect::<Vec<_>>());
-    assert!(next.is_none());
-    let Ok((Job::Relabel(more), _)) = jobs.try_recv() else {
+    let Job::Relabel(more) = next() else {
         panic!("the change after the most one write takes");
     };
-    let (second, next) = waiting_with(more, &jobs);
+    let second = waiting_with(more, &jobs);
     assert_eq!(names(&second), [most, most + 1, most + 2]);
-    assert!(matches!(next, Some((Job::Alone(_), _))));
-    let (last, next) = waiting_with(relabel(9), &jobs);
+    assert!(matches!(next(), Job::Alone(_)));
+    let last = waiting_with(relabel(9), &jobs);
     assert_eq!(names(&last), [9, most + 3]);
-    assert!(next.is_none());
+    assert!(matches!(jobs.next(Duration::ZERO), Next::Quiet));
 }
 
 #[test]
@@ -2593,6 +2790,7 @@ fn a_threads_authenticity_is_kept_and_read_back() {
         let mut threads = fake.threads.lock().unwrap();
         threads[0].authenticity = Authenticity::Pass;
         threads[0].brand_domain = Some("example.com".into());
+        threads[0].proof = crate::mail::Proof::Sender;
         threads[1].authenticity = Authenticity::Fail;
     }
     page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
@@ -2610,6 +2808,14 @@ fn a_threads_authenticity_is_kept_and_read_back() {
         want
     );
     assert_eq!(read(&db.typed("Subject", 10).unwrap()), want);
+    let proofs =
+        |rows: &[Row]| -> Vec<crate::mail::Proof> { rows.iter().map(|r| r.proof).collect() };
+    use crate::mail::Proof;
+    let want_proofs = [Proof::Sender, Proof::Unread, Proof::Unread];
+    assert_eq!(
+        proofs(&db.page(View::Inbox, None, None, 10).unwrap().rows),
+        want_proofs
+    );
     // A row changed through the feed keeps what the server now says.
     fake.offline.store(false, Ordering::SeqCst);
     fake.threads.lock().unwrap()[1].authenticity = Authenticity::Pass;
@@ -2622,9 +2828,11 @@ fn a_threads_authenticity_is_kept_and_read_back() {
     page(&*fake, &db, View::Sent, None, None, 10).unwrap();
     let sent = db.page(View::Sent, None, None, 10).unwrap();
     assert_eq!(sent.rows[0].authenticity, Authenticity::Unknown);
+    assert_eq!(sent.rows[0].proof, Proof::Unread);
     assert_eq!(sent.rows[0].brand_domain, None);
     let inbox = db.page(View::Inbox, None, None, 10).unwrap();
     assert_eq!(inbox.rows[0].authenticity, Authenticity::Pass);
+    assert_eq!(inbox.rows[0].proof, Proof::Sender);
     assert_eq!(inbox.rows[0].brand_domain.as_deref(), Some("example.com"));
     remove_db(&db);
 }
@@ -3562,11 +3770,11 @@ fn a_running_write_says_where_it_was_handed_over() {
         Ok(())
     });
     started.wait();
-    let (from, _) = locked(&db.tickets.running).expect("a write is running");
+    let (from, _) = locked(&db.running).expect("a write is running");
     assert_eq!(handed_from(from), format!("tests.rs:{line}"));
     go_on.send(()).unwrap();
     db.read(|_| Ok(())).unwrap();
-    assert!(locked(&db.tickets.running).is_none());
+    assert!(locked(&db.running).is_none());
     remove_db(&db);
 }
 
@@ -3874,6 +4082,58 @@ fn mail_filed_in_a_folder_never_joins_a_done_that_is_the_archive_folder() {
     changed(&fake, &["filed", "moved"]);
     sync(&*fake, &db, &[]).unwrap();
     assert_eq!(done(&db), ["arch"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_done_that_is_a_chosen_label_takes_only_mail_with_that_label() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("filed", &["Label_7"], 3_000),
+        ("archived", &[], 2_000),
+        ("both", &["Label_1", "Label_7"], 1_000),
+    ]);
+    page(&*fake, &db, View::Done, None, None, 10).unwrap();
+    *fake.done_label.lock().unwrap() = Some("Label_7".into());
+    sync(&*fake, &db, &[]).unwrap();
+    let done = |db: &MailStore| ids(&db.page(View::Done, None, None, 10).unwrap().rows);
+    assert_eq!(done(&db), ["filed", "both"]);
+    // Elsewhere, the label comes off one: it leaves Done.
+    fake.relabel("both", &[], &["Label_7"]).unwrap();
+    changed(&fake, &["both"]);
+    sync(&*fake, &db, &[]).unwrap();
+    assert_eq!(done(&db), ["filed"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_done_that_was_a_chosen_label_lists_all_archived_mail_once_none_is_chosen() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("filed", &["Label_7"], 3_000),
+        ("other", &["Label_1"], 2_000),
+        ("archived", &[], 1_000),
+    ]);
+    let choose = |label: Option<&str>| {
+        *fake.done_label.lock().unwrap() = label.map(String::from);
+        sync(&*fake, &db, &[]).unwrap();
+        ids(&page(&*fake, &db, View::Done, None, None, 10).unwrap().rows)
+    };
+    // The whole of it is kept, and it is one conversation: the others were never listed.
+    assert_eq!(choose(Some("Label_7")), ["filed"]);
+    assert_eq!(choose(Some("Label_1")), ["other"]);
+    assert_eq!(choose(None), ["filed", "other", "archived"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_store_from_an_older_version_knows_its_done_was_the_archive_folder() {
+    let db = MailStore::temp();
+    let label = |db: &MailStore| db.read(super::done_label).unwrap();
+    assert_eq!(label(&db), None);
+    db.write(|tx| super::set_value(tx, super::DONE_IS_ARCHIVE, &true))
+        .unwrap();
+    assert_eq!(label(&db).as_deref(), Some("ARCHIVE"));
     remove_db(&db);
 }
 
@@ -4324,4 +4584,320 @@ fn a_files_kind_goes_by_its_extension_then_its_type() {
         assert_eq!(FileKind::of(name, mime), kind, "{name} {mime}");
         assert_eq!(FileKind::from_number(kind.number()), kind);
     }
+}
+
+/// The message of thread `id`, sent when its thread says, from a list at `address`.
+fn from_a_list(fake: &Fake, id: &str, address: &str, one_click: bool) -> crate::mail::Message {
+    use crate::mail::Provider as _;
+    let sent = fake.summary(id, false).unwrap().timestamp_ms;
+    let mut message = fake.thread(id).unwrap().remove(0);
+    message.from = crate::mail::Person {
+        name: "City Deals".into(),
+        address: address.into(),
+    };
+    message.timestamp_ms = sent;
+    message.unsubscribe = Some(format!("https://list.example/{id}"));
+    message.one_click = one_click;
+    message
+}
+
+#[test]
+fn subscriptions_are_grouped_by_sender_with_what_was_opened() {
+    let db = MailStore::temp();
+    let since = db.opens_since().unwrap().expect("counted from the start");
+    let fake = fake_with(&[
+        ("old-read", &["INBOX"], DAY - 5_000),
+        ("old-unread", &["UNREAD"], DAY - 4_000),
+        ("new", &["INBOX", "UNREAD"], DAY + 1),
+        ("opened", &["INBOX"], DAY + 2),
+        ("receipt", &["INBOX", "CATEGORY_UPDATES"], DAY + 3),
+        ("offer", &["INBOX", "CATEGORY_PROMOTIONS"], DAY + 4),
+        ("binned", &["TRASH"], DAY + 5),
+    ]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    page(&*fake, &db, View::Done, None, None, 10).unwrap();
+    page(&*fake, &db, View::Trash, None, None, 10).unwrap();
+    for id in ["old-read", "old-unread", "new", "opened"] {
+        let message = from_a_list(&fake, id, "Offers@City.example", true);
+        assert!(db.keep_thread(id, vec![message]).unwrap(), "{id}");
+    }
+    let keep = |id: &str, address: &str| {
+        let message = from_a_list(&fake, id, address, false);
+        assert!(db.keep_thread(id, vec![message]).unwrap(), "{id}");
+    };
+    keep("receipt", "receipts@shop.example");
+    keep("offer", "offers@shop.example");
+    let binned = from_a_list(&fake, "binned", "binned@shop.example", true);
+    assert!(db.keep_thread("binned", vec![binned]).unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // Opened under another key, before it was moved.
+    let mut opened = from_a_list(&fake, "opened", "offers@city.example", true);
+    opened.key = "elsewhere".into();
+    db.note_opened_soon("opened", [&Header::from_message(&opened)]);
+
+    let found = db.subscriptions(0).unwrap();
+    let senders: Vec<_> = found.iter().map(|s| s.address.as_str()).collect();
+    // A receipt's unsubscribe link does not make it a newsletter, and Trash is left out.
+    assert_eq!(senders, ["offers@city.example", "offers@shop.example"]);
+    let city = &found[0];
+    // The one read before openings were counted is not known to have been opened.
+    assert_eq!((city.emails, city.counted, city.opened), (4, 3, 1));
+    assert_eq!(city.unsubscribe, "https://list.example/opened");
+    assert!(city.one_click);
+    assert_eq!(city.in_inbox, ["opened", "new", "old-read"]);
+    // Only since then.
+    assert_eq!(db.subscriptions(since).unwrap()[0].emails, 2);
+
+    // Kept before the index was: put in from the messages kept.
+    db.write(|tx| {
+        tx.execute_batch("DELETE FROM lists; DELETE FROM state WHERE key LIKE 'lists_settled%'")?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.subscriptions(0).unwrap().is_empty());
+    assert!(!db.lists_settled().unwrap());
+    while db.settle_lists(2).unwrap() > 0 {}
+    assert!(db.lists_settled().unwrap());
+    assert_eq!(db.subscriptions(0).unwrap(), found);
+    // The background fill does it too, as its last part.
+    db.write(|tx| {
+        tx.execute_batch("DELETE FROM lists; DELETE FROM state WHERE key LIKE 'lists_settled%'")?;
+        Ok(())
+    })
+    .unwrap();
+    while backfill::settle(&db).unwrap() == Step::More {}
+    assert!(db.lists_settled().unwrap());
+    assert_eq!(db.subscriptions(0).unwrap(), found);
+
+    // The mail cleared, what was opened is forgotten with it, and counted from then on.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    db.clear_soon();
+    assert!(db.subscriptions(0).unwrap().is_empty());
+    assert!(db.lists_settled().unwrap());
+    assert!(db.opens_since().unwrap() > Some(since));
+    let opens: Result<i64> =
+        db.read(|db| Ok(db.query_row("SELECT count(*) FROM opens", [], |r| r.get(0))?));
+    assert_eq!(opens.unwrap(), 0);
+    remove_db(&db);
+}
+
+#[test]
+fn a_conversation_with_others_or_partly_binned_is_not_put_away_nor_left() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("news", &["INBOX"], 2_000), ("mixed", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let list = "news@list.example";
+    let news = from_a_list(&fake, "news", list, true);
+    assert!(db.keep_thread("news", vec![news]).unwrap());
+    // A newsletter someone answered.
+    let first = from_a_list(&fake, "mixed", list, true);
+    let mut reply = fake.thread("mixed").unwrap().remove(0);
+    reply.key = "reply".into();
+    assert!(db.keep_thread("mixed", vec![first, reply]).unwrap());
+    // Opening a conversation opens the messages shown, not the others in it.
+    let mut second = from_a_list(&fake, "news", list, true);
+    (second.key, second.message_id) = ("second".into(), "<second@list.example>".into());
+    let shown = Header::from_message(&second);
+    let news = from_a_list(&fake, "news", list, true);
+    assert!(db.keep_thread("news", vec![second, news]).unwrap());
+    db.note_opened_soon("news", [&shown]);
+    let found = db.subscriptions(0).unwrap().remove(0);
+    assert_eq!((found.emails, found.opened), (3, 1));
+    let news = from_a_list(&fake, "news", list, true);
+    assert!(db.keep_thread("news", vec![news]).unwrap());
+    db.write(|tx| {
+        tx.execute(
+            "UPDATE threads SET message_count = 2 WHERE id = 'mixed'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let found = db.subscriptions(0).unwrap().remove(0);
+    assert_eq!(
+        (found.emails, found.in_inbox),
+        (2, vec!["news".to_string()])
+    );
+
+    // One of its messages moved to Spam while another stays in the inbox.
+    db.relabel("mixed", &["SPAM"], &[]).unwrap();
+    assert_eq!(db.subscriptions(0).unwrap()[0].emails, 1);
+    // One deleted: its link goes until the thread is read again.
+    db.relabel("mixed", &[], &["SPAM"]).unwrap();
+    assert_eq!(db.subscriptions(0).unwrap()[0].emails, 2);
+    let summary = fake.summary("mixed", false).unwrap();
+    assert_eq!(summary.message_count, 1);
+    db.write(move |tx| put_thread(tx, &summary, None).map(|_| ()))
+        .unwrap();
+    assert_eq!(db.subscriptions(0).unwrap()[0].emails, 1);
+    remove_db(&db);
+}
+
+#[test]
+fn a_list_message_warned_about_is_suspect() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("good", &["INBOX"], 2_000), ("scam", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let good = from_a_list(&fake, "good", "news@list.example", true);
+    assert!(db.keep_thread("good", vec![good]).unwrap());
+    let mut scam = from_a_list(&fake, "scam", "service@paypa1.com", true);
+    scam.from.name = "PayPal".into();
+    scam.key = String::new();
+    assert!(db.keep_thread("scam", vec![scam]).unwrap());
+    let found = db.subscriptions(0).unwrap();
+    let found = (found.iter().find(|s| s.address == "news@list.example")).expect("listed");
+    let mut senders = crate::scam::Senders::default();
+    for day in [0, 10, 20] {
+        senders.heard("service@paypal.com", day * DAY);
+    }
+    let suspect = |thread: &str, key: &str| db.is_list_suspect(thread, key, &senders).unwrap();
+    assert!(!suspect(&found.thread, &found.message));
+    // One kept before messages had keys goes by its place.
+    assert!(suspect("scam", "#0"));
+    // Not kept to be checked.
+    assert!(suspect("good", "another"));
+    assert!(suspect("gone", "x"));
+    remove_db(&db);
+}
+
+#[test]
+fn notifications_that_answer_one_another_are_no_subscription() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("issue", &["INBOX"], 2_000),
+        ("forged", &["INBOX", "CATEGORY_PROMOTIONS"], 1_000),
+    ]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let mut first = from_a_list(&fake, "issue", "notifications@code.example", true);
+    first.references = vec!["<issue@code.example>".into()];
+    assert!(db.keep_thread("issue", vec![first]).unwrap());
+    let mut forged = from_a_list(&fake, "forged", "offers@bank.example", false);
+    forged.authenticity = crate::mail::Authenticity::Fail;
+    assert!(db.keep_thread("forged", vec![forged]).unwrap());
+    assert!(db.subscriptions(0).unwrap().is_empty());
+    remove_db(&db);
+}
+
+#[test]
+fn a_newsletter_filed_as_a_discussion_is_listed_when_it_takes_one_click() {
+    let db = MailStore::temp();
+    let forums: &[&str] = &["INBOX", "CATEGORY_FORUMS"];
+    let fake = fake_with(&[
+        ("weekly", forums, 3_000),
+        ("talk", forums, 2_000),
+        ("event", &["INBOX", "CATEGORY_PROMOTIONS"], 1_000),
+    ]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    for (id, address, one_click) in [
+        ("weekly", "weekly@news.example", true),
+        ("talk", "talk@group.example", false),
+        ("event", "talk@group.example", false),
+    ] {
+        let message = from_a_list(&fake, id, address, one_click);
+        assert!(db.keep_thread(id, vec![message]).unwrap(), "{id}");
+    }
+    let found = db.subscriptions(0).unwrap();
+    let senders: Vec<_> = found.iter().map(|s| s.address.as_str()).collect();
+    assert_eq!(senders, ["weekly@news.example"]);
+    remove_db(&db);
+}
+
+#[test]
+fn a_shops_receipts_are_not_counted_nor_put_away_with_its_offers() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("offer", &["INBOX", "CATEGORY_PROMOTIONS"], 1_000),
+        ("statement", &["INBOX", "CATEGORY_UPDATES"], 2_000),
+    ]);
+    let mut order = Fake::thread("order", &["INBOX"], now_ms() - DAY + 3_000);
+    order.subject = "Success, we got your order.".into();
+    fake.add(order);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    for (id, one_click) in [("offer", true), ("statement", false), ("order", true)] {
+        let message = from_a_list(&fake, id, "hello@shop.example", one_click);
+        assert!(db.keep_thread(id, vec![message]).unwrap(), "{id}");
+    }
+    let found = db.subscriptions(0).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].emails, found[0].thread.as_str()), (1, "offer"));
+    assert_eq!(found[0].in_inbox, ["offer"]);
+    remove_db(&db);
+}
+
+#[test]
+fn the_way_out_is_a_vouched_messages_when_there_is_one() {
+    use crate::mail::Authenticity;
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("older", &["INBOX"], 1_000),
+        ("real", &["INBOX"], 2_000),
+        ("forged", &["INBOX"], 3_000),
+    ]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let list = "news@list.example";
+    let keep = |id: &str, authenticity: Authenticity, ahead: i64| {
+        let mut message = from_a_list(&fake, id, list, true);
+        message.authenticity = authenticity;
+        message.timestamp_ms += ahead;
+        assert!(db.keep_thread(id, vec![message]).unwrap(), "{id}");
+    };
+    // In the list's name and dated far ahead, with nothing to say who sent it.
+    keep("forged", Authenticity::Unknown, 1_000 * DAY);
+    keep("older", Authenticity::Unknown, 0);
+    // The latest one's while none is vouched for.
+    let found = db.subscriptions(0).unwrap().remove(0);
+    assert_eq!(found.unsubscribe, "https://list.example/forged");
+    assert!(found.latest_ms <= now_ms());
+    // Kept again, it was not sent again.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    keep("forged", Authenticity::Unknown, 1_000 * DAY);
+    assert_eq!(db.subscriptions(0).unwrap()[0].latest_ms, found.latest_ms);
+
+    keep("older", Authenticity::Pass, 0);
+    keep("real", Authenticity::Pass, 0);
+    let found = db.subscriptions(0).unwrap().remove(0);
+    assert_eq!(found.emails, 3);
+    assert_eq!(found.unsubscribe, "https://list.example/real");
+    assert_eq!(found.thread, "real");
+    remove_db(&db);
+}
+
+#[test]
+fn a_newsletter_taken_out_of_the_trash_is_listed_again() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("news", &["TRASH"], 1_000)]);
+    page(&*fake, &db, View::Trash, None, None, 10).unwrap();
+    let mut news = from_a_list(&fake, "news", "news@list.example", true);
+    news.bin = Some(crate::mail::Bin::Trash);
+    assert!(db.keep_thread("news", vec![news]).unwrap());
+    assert!(db.subscriptions(0).unwrap().is_empty());
+    db.relabel("news", &["INBOX"], &["TRASH"]).unwrap();
+    assert_eq!(db.subscriptions(0).unwrap()[0].in_inbox, ["news"]);
+    remove_db(&db);
+}
+
+#[test]
+fn an_answer_put_in_the_trash_does_not_clear_a_list_message() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("scam", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let mut senders = crate::scam::Senders::default();
+    for day in [0, 10, 20] {
+        senders.heard("service@paypal.com", day * DAY);
+    }
+    let suspect = |bin: Option<crate::mail::Bin>| {
+        let mut scam = from_a_list(&fake, "scam", "service@paypa1.com", true);
+        scam.from.name = "PayPal".into();
+        scam.key = "it".into();
+        let mut answer = from_a_list(&fake, "scam", "me@example.com", false);
+        (answer.key, answer.own_copy, answer.bin) = ("answer".into(), true, bin);
+        answer.unsubscribe = None;
+        answer.to = vec![scam.from.clone()];
+        answer.timestamp_ms -= 1_000;
+        assert!(db.keep_thread("scam", vec![answer, scam]).unwrap());
+        db.is_list_suspect("scam", "it", &senders).unwrap()
+    };
+    assert!(!suspect(None));
+    assert!(suspect(Some(crate::mail::Bin::Trash)));
+    remove_db(&db);
 }

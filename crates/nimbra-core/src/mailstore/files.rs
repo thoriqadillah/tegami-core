@@ -17,7 +17,7 @@ const FILES_SETTLED: &str = "files_settled";
 const FILES_SETTLED_TO: &str = "files_settled_to";
 /// The kept messages `settle_files` reads in one write, in bytes, once past it: more would
 /// hold up what waits for the database.
-const SETTLED_AT_ONCE: usize = 8 * 1024 * 1024;
+pub(super) const SETTLED_AT_ONCE: usize = 8 * 1024 * 1024;
 
 /// Adds the `files` table. A table older versions do not name, so the database still opens
 /// in them; its rows go with their thread's.
@@ -43,6 +43,12 @@ pub(super) fn keep_files(connection: &mut Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS files_time ON files (timestamp_ms DESC);",
     )?;
     Ok(())
+}
+
+/// Marks a store with nothing kept from before the index as all in it (`FILES_SETTLED`): a
+/// new one, or one just cleared. Never one with messages kept, whose files it would hide.
+pub(super) fn mark_settled(tx: &Transaction) -> Result<()> {
+    set_value(tx, FILES_SETTLED, &true)
 }
 
 /// Puts the files of thread `rowid`'s kept messages (`content`) in the index, in place of
@@ -195,16 +201,18 @@ fn where_of(filter: &FileFilter, skip: &str) -> (String, Vec<rusqlite::types::Va
 impl MailStore {
     /// The newest `most` kept files `filter` lets through, newest first. Blocking (disk).
     pub fn files(&self, filter: &FileFilter, most: usize) -> Result<Vec<KeptFile>> {
-        let (matching, mut values) = where_of(filter, "");
-        values.push((most as i64).into());
+        let (matching, values) = where_of(filter, "");
+        // A number, not a parameter: `connect` has plans made without the values given, and
+        // this one turns on it. Without it, the newest are looked for along the index, which
+        // for a filter that finds few reads every file out of order.
+        let most = i64::try_from(most).unwrap_or(i64::MAX);
         let sql = format!(
             "SELECT t.id, t.subject, f.message, f.attachment, f.name, f.mime, f.kind, f.size,
                f.sender, f.sender_address, f.own, f.message_id, f.timestamp_ms, f.rfc_message_id
              FROM files f JOIN threads t ON t.rowid = f.thread
              WHERE {matching}
              ORDER BY f.timestamp_ms DESC, f.thread DESC, f.message, f.attachment
-             LIMIT ?{}",
-            values.len()
+             LIMIT {most}"
         );
         self.read(move |db| {
             let mut statement = db.prepare_cached(&sql)?;

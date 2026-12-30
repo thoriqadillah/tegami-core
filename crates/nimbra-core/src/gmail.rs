@@ -94,6 +94,15 @@ const KEYCHAIN_SERVICE: &str = "nimbra";
 const KEYCHAIN_USER: &str = "gmail-refresh-token";
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+/// The limit for a conversation or a message with its content, which can be large.
+const CONTENT_TIMEOUT: Duration = Duration::from_secs(40);
+/// The most read of a conversation in one answer, and of one message: a longer conversation
+/// is read message by message (`Client::thread_by_message`).
+const MAX_CONTENT_BYTES: u64 = if cfg!(test) {
+    1024 * 1024
+} else {
+    32 * 1024 * 1024
+};
 /// How many pages of the change feed to read before giving up and fetching afresh.
 const HISTORY_PAGES: usize = 10;
 
@@ -680,6 +689,14 @@ impl Client {
         }
     }
 
+    /// A mailbox's `Scope`: with an archive label chosen, Done is that label's.
+    fn scope(&self, view: View, label_id: Option<&str>) -> Result<Option<Scope>> {
+        match (view.base(), self.archive_label.as_deref()) {
+            (View::Done, Some(label)) => Scope::of(View::Label(0), Some(label)),
+            _ => Scope::of(view, label_id),
+        }
+    }
+
     /// Before Done with an archive label goes out: the threads (by row id, a message's
     /// row standing for its thread) whose listed rows do not have the label yet, for Undo
     /// to take it off them alone. One not listed is taken as without it.
@@ -925,13 +942,35 @@ impl Client {
         request: crate::http::Request,
         body: Option<serde_json::Value>,
     ) -> Result<T> {
+        self.send_within(request, body, crate::http::MAX_TEXT, HTTP_TIMEOUT)
+    }
+
+    /// `send` for a conversation or a message with its content: more is read of it, and it
+    /// may take longer. Past `MAX_CONTENT_BYTES` it fails as `TooLarge`.
+    fn read_content<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.send_within(
+            http().get(&format!("{API}/{path}")).query("format", "full"),
+            None,
+            MAX_CONTENT_BYTES,
+            CONTENT_TIMEOUT,
+        )
+    }
+
+    /// `send`, reading an answer of up to `most` bytes that comes within `time`.
+    fn send_within<T: serde::de::DeserializeOwned>(
+        &self,
+        request: crate::http::Request,
+        body: Option<serde_json::Value>,
+        most: u64,
+        time: Duration,
+    ) -> Result<T> {
         // Gmail limits how many requests a user may make per minute. When it says so, the
         // account's bucket pauses every request (`quota`), and this one tries once more
         // after the pause; the app keeps trying in its own time after that.
         let mut retried = false;
         loop {
             let result = self.authorized(
-                &request.clone().timeout(self.timeout(HTTP_TIMEOUT)?),
+                &request.clone().timeout(self.timeout(time)?),
                 body.as_ref().map_or(Payload::None, Payload::Json),
             )?;
             if let Err(crate::http::Error::Status(code @ (403 | 429), response)) = result {
@@ -956,9 +995,18 @@ impl Client {
             // nothing in it, such as no unread mail. That is an empty object, not an error.
             let text = self
                 .finish(result)?
-                .into_string()
+                .into_string_up_to(most)
                 .context("reading Gmail's reply")
                 .context(MayHaveArrived)?;
+            let Some(text) = text else {
+                let error = anyhow::Error::from(TooLarge);
+                // The answer came: only a change needs care not to be made twice.
+                return Err(if request.method() == "GET" {
+                    error
+                } else {
+                    error.context(MayHaveArrived)
+                });
+            };
             let text = if text.trim().is_empty() {
                 "{}"
             } else {
@@ -1747,7 +1795,7 @@ impl Client {
             request = request.query("pageToken", page);
         }
         // Kept on this Mac only.
-        let Some(scope) = Scope::of(view, label_id)? else {
+        let Some(scope) = self.scope(view, label_id)? else {
             return Ok(Listing::default());
         };
         self.send(scope.apply(request, None), None)
@@ -1850,7 +1898,7 @@ impl Client {
         {
             bail!("unexpected thread id");
         }
-        let Some(scope) = Scope::of(view, label_id)? else {
+        let Some(scope) = self.scope(view, label_id)? else {
             return Ok(vec![None; page.len()]);
         };
         let (list, fields) = if messages {
@@ -2009,7 +2057,7 @@ impl Client {
             }
             request = request.query("pageToken", page);
         }
-        let Some(scope) = Scope::of(view, label_id)? else {
+        let Some(scope) = self.scope(view, label_id)? else {
             return Ok((Vec::new(), None));
         };
         let listing: Ids = self.send(scope.apply(request, None), None)?;
@@ -2119,26 +2167,49 @@ impl Client {
         let path = target(id)
             .filter(|_| message_row(id).is_some())
             .context("unexpected message id")?;
-        let raw: RawMessage = self.send(
-            http().get(&format!("{API}/{path}")).query("format", "full"),
-            None,
-        )?;
-        let mut message = self.message(&raw);
-        if let (Some(html), Some(payload)) = (message.html.as_mut(), raw.payload.as_ref())
-            && !raw.is_protected()
-            && html.contains("cid:")
-        {
-            self.inline_images(html, payload, &raw.id);
-        }
-        Ok(message)
+        Ok(self.message_with_images(&self.read_content(&path)?))
     }
 
-    /// Every message in a thread, oldest first, as plain text.
+    /// Every message in a thread, oldest first, as plain text. One request, or when the
+    /// conversation is too large for one, one for each message. Blocking (network).
     pub fn thread(&self, id: &str) -> Result<Vec<Message>> {
         if !is_id(id) {
             bail!("unexpected thread id");
         }
-        Ok(self.messages_of(&self.full_thread(id)?))
+        match self.read_content::<Thread>(&format!("threads/{id}")) {
+            Ok(thread) => Ok(self.messages_of(&thread)),
+            Err(error) if error.is::<TooLarge>() => self.thread_by_message(id),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `thread`, each message asked for on its own and let go of before the next: only what
+    /// is shown of each is held. One deleted meanwhile is left out. `id` is checked.
+    fn thread_by_message(&self, id: &str) -> Result<Vec<Message>> {
+        let listed: Thread = self.send(
+            http()
+                .get(&format!("{API}/threads/{id}"))
+                .query("format", "minimal")
+                .query("fields", "id,messages(id)"),
+            None,
+        )?;
+        // A count only: never an id or an address.
+        eprintln!(
+            "tegami: a large conversation is read message by message ({})",
+            listed.messages.len()
+        );
+        let mut messages = Vec::with_capacity(listed.messages.len());
+        for RawMessage { id, .. } in &listed.messages {
+            if !is_id(id) {
+                bail!("unexpected message id");
+            }
+            match self.read_content(&format!("messages/{id}")) {
+                Ok(raw) => messages.push(self.message_with_images(&raw)),
+                Err(error) if is_gone(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(messages)
     }
 
     /// `thread` for several threads (`Provider::threads`), in batch requests
@@ -2157,13 +2228,14 @@ impl Client {
                 serde_json::from_str::<Thread>(body)
                     .ok()
                     .filter(|t| t.id == id)
+                    .map(|t| self.messages_of(&t))
             },
-            |id| self.full_thread(id).map(Some),
+            |id| self.thread(id).map(Some),
         );
         match read {
             Ok(threads) => threads
                 .into_iter()
-                .map(|thread| Ok(thread.map_or_else(Vec::new, |t| self.messages_of(&t))))
+                .map(|t| Ok(t.unwrap_or_default()))
                 .collect(),
             Err(error) if every_thread_waits(&error) => {
                 let mut errors = Errors::new(error);
@@ -2173,30 +2245,26 @@ impl Client {
         }
     }
 
-    /// A thread with its messages' full content: one request.
-    fn full_thread(&self, id: &str) -> Result<Thread> {
-        self.send(
-            http()
-                .get(&format!("{API}/threads/{id}"))
-                .query("format", "full"),
-            None,
-        )
-    }
-
     /// `thread`'s messages, from the thread Gmail gave.
     fn messages_of(&self, thread: &Thread) -> Vec<Message> {
-        let mut messages: Vec<Message> = thread.messages.iter().map(|m| self.message(m)).collect();
-        // Images embedded in the message itself (`cid:` links) are inlined as data URLs,
-        // so the original view can show them without any network access.
-        for (message, raw) in messages.iter_mut().zip(&thread.messages) {
-            if let (Some(html), Some(payload)) = (message.html.as_mut(), raw.payload.as_ref())
-                && !raw.is_protected()
-                && html.contains("cid:")
-            {
-                self.inline_images(html, payload, &raw.id);
-            }
+        thread
+            .messages
+            .iter()
+            .map(|m| self.message_with_images(m))
+            .collect()
+    }
+
+    /// `message`, with the images embedded in the message itself (`cid:` links) inlined as
+    /// data URLs, so the original view can show them without any network access.
+    fn message_with_images(&self, raw: &RawMessage) -> Message {
+        let mut message = self.message(raw);
+        if let (Some(html), Some(payload)) = (message.html.as_mut(), raw.payload.as_ref())
+            && !raw.is_protected()
+            && html.contains("cid:")
+        {
+            self.inline_images(html, payload, &raw.id);
         }
-        messages
+        message
     }
 
     /// Replaces `cid:` image links in `html` with the image data from the message's parts.
@@ -2212,11 +2280,7 @@ impl Client {
             else {
                 continue;
             };
-            let mime = part.mime_type.to_ascii_lowercase();
-            if !matches!(
-                mime.as_str(),
-                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-            ) {
+            if !crate::mail::may_be_picture(&part.mime_type) {
                 continue;
             }
             if !html.contains(&format!("cid:{cid}")) {
@@ -2231,8 +2295,11 @@ impl Client {
                     .and_then(|att| self.download(message_id, att).ok()),
             };
             let Some(bytes) = bytes else { continue };
+            let Some(mime) = crate::mail::picture_type(&part.mime_type, &bytes) else {
+                continue;
+            };
             // One image too large for what is left skips it, not the smaller ones after it.
-            let _ = crate::mail::inline_image(html, &cid, &mime, &bytes, &mut budget);
+            let _ = crate::mail::inline_image(html, &cid, mime, &bytes, &mut budget);
         }
     }
 
@@ -3361,6 +3428,9 @@ fn send_as_aliases(listing: SendAsListing) -> Vec<Alias> {
 
 /// The app reaches Gmail through the provider interface; each call is the method above.
 impl Provider for Client {
+    fn done_label(&self) -> Option<String> {
+        self.archive_label.clone()
+    }
     fn profile(&self) -> Result<(String, String)> {
         Client::profile(self)
     }
@@ -4601,6 +4671,15 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
                     &crate::mail::Receiver::Gmail,
                 )
             }),
+        proof: last
+            .filter(|_| !recipient)
+            .map_or_else(Default::default, |m| {
+                crate::mail::proof(
+                    m.header("Authentication-Results"),
+                    &address_of(m.header("From")),
+                    &crate::mail::Receiver::Gmail,
+                )
+            }),
         subject: first
             .map(|m| m.header("Subject").trim().to_string())
             .filter(|s| !s.is_empty())
@@ -4946,6 +5025,9 @@ struct RawMessage {
     label_ids: Vec<String>,
     #[serde(default)]
     internal_date: String,
+    /// Its size in bytes, roughly.
+    #[serde(default)]
+    size_estimate: u64,
     payload: Option<Part>,
 }
 
@@ -4985,6 +5067,25 @@ fn message_of(m: &RawMessage) -> Message {
         ),
         unsubscribe,
         authenticity,
+        signers: crate::mail::signers(
+            m.header("Authentication-Results"),
+            &crate::mail::Receiver::Gmail,
+        ),
+        enforced: crate::mail::enforced(
+            m.header("Authentication-Results"),
+            &person(m.header("From")).address,
+            &crate::mail::Receiver::Gmail,
+        ),
+        proof: crate::mail::proof(
+            m.header("Authentication-Results"),
+            &person(m.header("From")).address,
+            &crate::mail::Receiver::Gmail,
+        ),
+        on_list: crate::mail::on_list(Some(m.header("List-Id")), Some(m.header("List-Post"))),
+        list: Some(m.header("List-Id").trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        size: (m.size_estimate > 0).then_some(m.size_estimate),
         own_copy: is_own_copy(&m.label_ids),
         draft: crate::mail::is_unsent(&m.label_ids),
         unread: m.label_ids.iter().any(|l| l == "UNREAD"),
@@ -6130,6 +6231,22 @@ mod tests {
     }
 
     #[test]
+    fn with_an_archive_label_chosen_done_lists_that_label_alone() {
+        let labels = |client: &Client| {
+            let scope = client.scope(View::Done, None).unwrap().unwrap();
+            (scope.labels, scope.words)
+        };
+        let plain = Client::new(Config::new("id", None).unwrap(), "r".into(), "a".into());
+        assert_eq!(labels(&plain).0, Vec::<String>::new());
+        assert!(plain.done_label().is_none());
+        let mut chosen = crate::settings::Mailboxes::default();
+        chosen.set(crate::mail::Role::Archive, Some("Label_7"));
+        let client = plain.with_mailboxes(&chosen);
+        assert_eq!(labels(&client), (vec!["Label_7".to_string()], None));
+        assert_eq!(client.done_label().as_deref(), Some("Label_7"));
+    }
+
+    #[test]
     fn done_adds_the_chosen_archive_label_and_undo_takes_it_off() {
         let mut chosen = crate::settings::Mailboxes::default();
         chosen.set(crate::mail::Role::Archive, Some("Label_7"));
@@ -6502,6 +6619,7 @@ mod tests {
             sender_address: String::new(),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,
@@ -6691,6 +6809,7 @@ mod tests {
             sender_address: String::new(),
             brand_domain: None,
             authenticity: Default::default(),
+            proof: Default::default(),
             subject: String::new(),
             snippet: String::new(),
             timestamp_ms: 0,
@@ -7602,7 +7721,9 @@ mod tests {
         );
         let png = b"\x89PNG\r\n\x1a\npicture";
         let html_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(b"<p>Look</p><img src=\"cid:img1@nimbra\">");
+            .encode(b"<p>Look</p><img src=\"cid:img1@nimbra\"><img src=\"cid:header\">");
+        let gif_b64 =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"GIF89a, labelled a file");
         let img_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(png);
         let draft_reply = serde_json::json!({
             "id": "r1234",
@@ -7624,6 +7745,15 @@ mod tests {
                                 {"name": "Content-Disposition", "value": "inline"}
                             ],
                             "body": {"data": img_b64}
+                        },
+                        {
+                            "mimeType": "application/octet-stream",
+                            "filename": "header.gif",
+                            "headers": [
+                                {"name": "Content-ID", "value": "<header>"},
+                                {"name": "Content-Disposition", "value": "inline; filename=\"header.gif\""}
+                            ],
+                            "body": {"data": gif_b64}
                         }
                     ]
                 }
@@ -7640,6 +7770,7 @@ mod tests {
         let html = draft.html.expect("draft html");
         let expected = base64::engine::general_purpose::STANDARD.encode(png);
         assert!(html.contains(&format!("data:image/png;base64,{expected}")));
+        assert!(html.contains("data:image/gif;base64,R0lGODlh"));
         assert!(!html.contains("cid:"));
         assert!(draft.attachments.is_empty());
     }
@@ -7880,6 +8011,88 @@ mod tests {
         assert_eq!(threads[0].as_ref().unwrap()[0].key, "t1m");
         assert!(threads[1].is_err());
         assert_eq!(threads[2].as_ref().unwrap()[0].key, "t3m");
+    }
+
+    /// Gmail with one conversation, `t1`, of messages with this much text each. Batches go
+    /// unanswered (500).
+    fn large_thread_server(texts: &[usize]) -> crate::fetching::serve::Server {
+        use crate::fetching::serve::{Reply, Server};
+        crate::testing::keychain_in_memory();
+        let server = Server::start(&["oauth2.googleapis.com", "gmail.googleapis.com"]);
+        let messages: Vec<serde_json::Value> = texts
+            .iter()
+            .enumerate()
+            .map(|(n, size)| {
+                serde_json::json!({"id": format!("m{n}"), "threadId": "t1",
+                "labelIds": ["INBOX"], "internalDate": "1000", "snippet": "Hi",
+                "payload": {"mimeType": "text/plain", "headers": [
+                    {"name": "From", "value": "Ana <ana@example.com>"},
+                    {"name": "Subject", "value": "Plans"},
+                ], "body": {"data": URL_SAFE_NO_PAD.encode("word ".repeat(size / 5))}}})
+            })
+            .collect();
+        server.handle(move |asked| {
+            let path = asked.path.as_str();
+            Some(if path == "/token" {
+                Reply::json(
+                    200,
+                    &serde_json::json!({"access_token": "fresh", "expires_in": 3600}),
+                )
+            } else if path.starts_with("/batch/") {
+                Reply::status(500)
+            } else if path.starts_with("/gmail/v1/users/me/threads/t1?format=full") {
+                Reply::json(200, &serde_json::json!({"id": "t1", "messages": messages}))
+            } else if path.starts_with("/gmail/v1/users/me/threads/t1?format=minimal") {
+                // The last was deleted since: listed, and not found below.
+                let mut ids: Vec<_> = messages
+                    .iter()
+                    .map(|m| serde_json::json!({"id": m["id"]}))
+                    .collect();
+                ids.push(serde_json::json!({"id": "deleted"}));
+                Reply::json(200, &serde_json::json!({"id": "t1", "messages": ids}))
+            } else if let Some(message) = messages.iter().find(|m| {
+                let id = m["id"].as_str().unwrap();
+                path == format!("/gmail/v1/users/me/messages/{id}?format=full")
+            }) {
+                Reply::json(200, message)
+            } else {
+                Reply::status(404)
+            })
+        });
+        server
+    }
+
+    #[test]
+    fn a_conversation_too_large_for_one_answer_comes_message_by_message() {
+        // Neither message is too large; together they are.
+        let server = large_thread_server(&[500_000, 500_000]);
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "big1".into());
+        let keys = |messages: &[Message]| -> Vec<String> {
+            messages.iter().map(|m| m.key.clone()).collect()
+        };
+        assert_eq!(keys(&client.thread("t1").unwrap()), ["m0", "m1"]);
+        // The fill's too.
+        let threads = client.threads(&["t1".to_string()]);
+        assert_eq!(keys(threads[0].as_ref().unwrap()), ["m0", "m1"]);
+        assert!(server.asked().iter().any(|a| a.contains("/messages/m1")));
+    }
+
+    #[test]
+    fn a_conversation_that_fits_comes_in_one_answer() {
+        let server = large_thread_server(&[1_000, 1_000]);
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "big2".into());
+        assert_eq!(client.thread("t1").unwrap().len(), 2);
+        assert!(!server.asked().iter().any(|a| a.contains("/messages/")));
+    }
+
+    /// An answer that came and is too large is no lost connection: said as what it is.
+    #[test]
+    fn a_message_too_large_alone_is_said_so() {
+        let _server = large_thread_server(&[2_000_000]);
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "big3".into());
+        let error = client.thread("t1").err().expect("too large");
+        assert!(error.is::<TooLarge>(), "{error:#}");
+        assert!(!error.is::<MayHaveArrived>() && !error.is::<Offline>());
     }
 
     #[test]

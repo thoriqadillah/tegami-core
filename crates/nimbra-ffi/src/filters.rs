@@ -238,6 +238,8 @@ mod tests {
 
     #[test]
     fn filters_are_kept_in_order_for_each_account() {
+        // The backup's test counts every account's filters, and one is deleted here.
+        let _held = crate::engine::locked(&crate::engine::tests::PREFERENCES);
         let engine = engine();
         let (id, _) = fake_account(&engine, "filters@example.org");
         let (other, _) = fake_account(&engine, "nofilters@example.org");
@@ -284,10 +286,7 @@ mod tests {
         let why = |filter: MailFilter| engine.filter_problem(id.clone(), filter).unwrap();
         for (refused, problem) in [
             (filter(""), FilterProblem::NotASearch),
-            (
-                filter("list:news.example.com"),
-                FilterProblem::OnlyGmailKnows,
-            ),
+            (filter("category:social"), FilterProblem::OnlyGmailKnows),
             (filter("is:unread"), FilterProblem::MatchesEverything),
             (
                 MailFilter {
@@ -301,6 +300,7 @@ mod tests {
             assert!(engine.save_filter(id.clone(), refused).is_err());
         }
         assert_eq!(why(filter("from:ana@example.com")), None);
+        assert_eq!(why(filter("list:news.example.com larger:5M")), None);
         let mut last = None;
         for n in 0..filters::MAX {
             let kept = engine.save_filter(id.clone(), filter(&format!("from:a{n}@example.com")));

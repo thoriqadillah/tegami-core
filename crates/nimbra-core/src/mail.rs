@@ -223,19 +223,24 @@ impl View {
 
     /// Whether a changed thread is in this mailbox. A shared mailbox's (`SHARED`) is in its
     /// own folders' alone. Done is Gmail's: see `takes_on` for an account whose Done is
-    /// its Archive folder.
+    /// one folder or label.
     pub fn takes(&self, thread: &Summary, label_id: Option<&str>) -> bool {
-        self.takes_on(thread, label_id, false)
+        self.takes_on(thread, label_id, None)
     }
 
-    /// `takes`, on an account whose Done is its Archive folder alone when `archive_done`
-    /// (`Provider::done_is_archive`): mail filed in another folder is not in it.
-    pub fn takes_on(&self, thread: &Summary, label_id: Option<&str>, archive_done: bool) -> bool {
+    /// `takes`, on an account whose Done is one label alone when `done_label` names it
+    /// (`Provider::done_label`): mail filed elsewhere is not in it.
+    pub fn takes_on(
+        &self,
+        thread: &Summary,
+        label_id: Option<&str>,
+        done_label: Option<&str>,
+    ) -> bool {
         if !matches!(self, View::Label(_)) && thread.labels.iter().any(|l| l == SHARED) {
             return false;
         }
-        if archive_done && *self == View::Done {
-            return thread.labels.iter().any(|l| l == "ARCHIVE");
+        if let (Some(done), View::Done) = (done_label, self) {
+            return thread.labels.iter().any(|l| l == done);
         }
         // Gmail searches message by message: one that qualifies brings its thread.
         let none_of = |out: &[&str]| {
@@ -429,6 +434,20 @@ impl std::fmt::Display for MayHaveArrived {
     }
 }
 
+/// The server's answer came, and is more than the engine reads at once: asking again gives
+/// the same. A conversation is read message by message before it comes to this
+/// (`gmail::Client::thread`), so one of its messages alone is too large.
+#[derive(Debug)]
+pub struct TooLarge;
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This conversation is too large to open.")
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
 /// The server said to slow down (Gmail's rate limit), still after the retries it was
 /// given. Worth trying again a little later; nothing was changed.
 #[derive(Debug)]
@@ -470,6 +489,23 @@ impl std::fmt::Display for OtherMailbox {
 }
 
 impl std::error::Error for OtherMailbox {}
+
+/// On Gmail over IMAP with All Mail hidden from IMAP: a label can't come off mail whose
+/// only copy is in that label's own folder (the inbox's, for Done), as Gmail ignores that,
+/// and there is no folder to move it into. Not made; nothing was changed.
+#[derive(Debug)]
+pub struct AllMailHidden;
+
+impl std::fmt::Display for AllMailHidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Gmail can't take mail out of a mailbox while All Mail is hidden from IMAP. In \
+             Gmail's settings, under Labels, turn on Show in IMAP for All Mail.",
+        )
+    }
+}
+
+impl std::error::Error for AllMailHidden {}
 
 /// Not made, and worth making again later by itself: the server could not be reached
 /// (`Offline`), said to slow down (`RateLimited`) or had no room for the request (`Busy`).
@@ -554,9 +590,42 @@ impl std::fmt::Display for Answered {
 
 impl std::error::Error for Answered {}
 
+type Hook = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
+
 std::thread_local! {
-    static DELIVERED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
-        const { std::cell::RefCell::new(None) };
+    static DELIVERED: Hook = const { std::cell::RefCell::new(None) };
+    static STORED: Hook = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work` with `hook` in `place`, called once on this thread: when the provider says so
+/// (`call`), else when `work` returns `Ok`. Never when it fails before.
+fn hooked<T, E>(
+    place: &'static std::thread::LocalKey<Hook>,
+    hook: impl FnMut() + 'static,
+    work: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    /// Takes the hook back however `work` ends (a panic too), so later work on this thread
+    /// never calls it.
+    struct Clear(&'static std::thread::LocalKey<Hook>);
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            self.0.with(|d| d.borrow_mut().take());
+        }
+    }
+    place.with(|d| *d.borrow_mut() = Some(Box::new(hook)));
+    let _clear = Clear(place);
+    let result = work();
+    if result.is_ok() {
+        // Still here when the provider did not say so itself.
+        call(place);
+    }
+    result
+}
+
+fn call(place: &'static std::thread::LocalKey<Hook>) {
+    if let Some(mut hook) = place.with(|d| d.borrow_mut().take()) {
+        hook();
+    }
 }
 
 /// Runs `send` with `hook` called (once, on this thread) as soon as the server has taken
@@ -567,29 +636,29 @@ pub fn when_delivered<T, E>(
     hook: impl FnMut() + 'static,
     send: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
-    /// Takes the hook back however `send` ends (a panic too), so a later send on this
-    /// thread never calls it.
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            DELIVERED.with(|d| d.borrow_mut().take());
-        }
-    }
-    DELIVERED.with(|d| *d.borrow_mut() = Some(Box::new(hook)));
-    let _clear = Clear;
-    let result = send();
-    if result.is_ok() {
-        // Still here when the provider did not say so itself (it was taken with the reply).
-        delivered();
-    }
-    result
+    hooked(&DELIVERED, hook, send)
 }
 
 /// The server took the message being sent (see [`when_delivered`]).
 pub(crate) fn delivered() {
-    if let Some(mut hook) = DELIVERED.with(|d| d.borrow_mut().take()) {
-        hook();
-    }
+    call(&DELIVERED);
+}
+
+/// Runs `save` (a [`Provider::save_draft`]) with `hook` called (once, on this thread) as soon
+/// as the server has the draft: on IMAP before what follows it (taking the earlier save out,
+/// reading Drafts again), so the app can say it is saved while that still runs; on the others,
+/// when `save` returns `Ok`. Never when the draft was not saved. The draft's new id comes only
+/// with what `save` returns: until then, it is not to be saved over again.
+pub fn when_stored<T, E>(
+    hook: impl FnMut() + 'static,
+    save: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    hooked(&STORED, hook, save)
+}
+
+/// The server has the draft being saved (see [`when_stored`]).
+pub(crate) fn stored() {
+    call(&STORED);
 }
 
 /// A row, fresh, for either kind of id: a thread's (`Provider::summary`), or for a message
@@ -641,6 +710,27 @@ pub fn rows_of(client: &Client, ids: &[String], recipient: bool) -> Result<Vec<O
         .map(|id| found.get(id).cloned().flatten())
         .collect())
 }
+
+/// The folder of what was asked for was numbered anew by its server (another UIDVALIDITY),
+/// so where it is now is not known until the folder is looked at again. `is_gone` as well,
+/// for who does not ask again: this tells it apart from mail that went.
+#[derive(Debug)]
+pub struct Renumbered;
+
+impl Renumbered {
+    /// What was asked for is not where it was, in the words given.
+    pub(crate) fn gone(text: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Renumbered).context(Answered::gone(text))
+    }
+}
+
+impl std::fmt::Display for Renumbered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server numbered the folder anew")
+    }
+}
+
+impl std::error::Error for Renumbered {}
 
 /// Whether what was asked for is not on the server (sent or deleted, say).
 pub fn is_gone(error: &anyhow::Error) -> bool {
@@ -795,6 +885,8 @@ pub(crate) fn split_quote(text: &str) -> (String, Option<String>) {
         let line = line.trim();
         line.starts_with('>')
             || (line.starts_with("On ") && line.ends_with("wrote:"))
+            // Zoho's.
+            || (line.starts_with("---") && crate::quoted::is_attribution(line))
             || line.contains("Forwarded message")
             || line.starts_with("-----Original Message")
     });
@@ -2044,6 +2136,29 @@ pub fn shown_by_cid<'a>(mut html: impl Iterator<Item = &'a str>, content_id: &st
     html.any(|html| html.contains(&link))
 }
 
+/// The type an embedded image is shown as: what its bytes are, as senders label pictures
+/// `application/octet-stream` or `image/jpg`, else its label when that is a type the reader
+/// shows. `None` for anything else: an SVG may hold scripts, and a file is no picture.
+pub(crate) fn picture_type(label: &str, bytes: &[u8]) -> Option<&'static str> {
+    if let Some(kind) = crate::rich::sniff(bytes) {
+        return Some(crate::signature_pictures::mime(kind));
+    }
+    ["image/png", "image/jpeg", "image/gif", "image/webp"]
+        .into_iter()
+        .find(|shown| label.eq_ignore_ascii_case(shown))
+}
+
+/// Whether a part with this label may be a picture, before its bytes are here to tell
+/// (`picture_type`): an image of any type, or a file of no type.
+pub(crate) fn may_be_picture(label: &str) -> bool {
+    let label = label.to_ascii_lowercase();
+    label.starts_with("image/")
+        || matches!(
+            label.as_str(),
+            "application/octet-stream" | "binary/octet-stream"
+        )
+}
+
 /// Replaces every `cid:` link to one embedded image with its data, when what that adds fits
 /// in `budget`, which it then takes from. Counted per link: one image linked a thousand
 /// times would otherwise grow the HTML a thousandfold.
@@ -2599,6 +2714,11 @@ pub struct Summary {
     /// a recipient's row and for rows kept before it was read.
     #[serde(default)]
     pub authenticity: Authenticity,
+    /// How far the user's provider proves the latest message's sender (`proof`), which the
+    /// history of senders also learns from (`scam::teaches`). `Unread` for a recipient's
+    /// row and for rows kept before it was read.
+    #[serde(default, skip_serializing_if = "Proof::is_unread")]
+    pub proof: Proof,
     pub subject: String,
     pub snippet: String,
     pub timestamp_ms: i64,
@@ -2804,6 +2924,19 @@ pub struct Message {
     pub html: Option<String>,
     /// Whether its sender is vouched for (`authenticity`).
     pub authenticity: Authenticity,
+    /// The organisational domains whose DKIM signatures passed (`signers`).
+    pub signers: Vec<String>,
+    /// DMARC failed under a policy that refuses or quarantines (`enforced`).
+    pub enforced: bool,
+    /// How far the checks on where it came from prove its sender (`proof`).
+    pub proof: Proof,
+    /// Sent through a mailing list (`on_list`).
+    pub on_list: bool,
+    /// Its List-Id header, for `list:`; `None` without one.
+    pub list: Option<String>,
+    /// Its size in bytes, as the provider says (Gmail's estimate) or as downloaded with
+    /// the files left out added back; `None` when not known.
+    pub size: Option<u64>,
     /// The account's own copy of what the user wrote: Gmail labels it `SENT` or `DRAFT`,
     /// or over IMAP a copy of it is in the Sent or Drafts mailbox. Mail that arrived, mail
     /// to self as received, and anything not known is false, so the account's picture shows
@@ -3099,6 +3232,12 @@ pub trait Provider: Send + Sync {
     fn downloaded(&self) -> u64 {
         0
     }
+    /// Those of `ids` (threads') whose conversation has another id now, with it: over IMAP
+    /// one is joined to another when they turn out to be the same. For what is kept by a
+    /// thread's id and shown on its row (`notes::follow`). Memory only.
+    fn threads_now(&self, _ids: &[String]) -> std::collections::HashMap<String, String> {
+        std::collections::HashMap::new()
+    }
     /// Forgets the list rows kept in memory.
     fn forget_rows(&self);
     /// Sorts the inbox into the Split Inbox with what the account knows of people
@@ -3118,6 +3257,24 @@ pub trait Provider: Send + Sync {
     /// (`None`): kept by `contacts::Learning`, and the provider has their threads sorted
     /// again (the change feed tells of them).
     fn choose_category(&self, _address: &str, _category: Option<crate::sorting::Category>) {}
+    /// What the account's mail says of its senders, for the scam checks (`scam::check`):
+    /// kept by `contacts::Learning`. The default knows no one.
+    fn senders(&self) -> crate::scam::Senders {
+        crate::scam::Senders::default()
+    }
+    /// Trusts a sender's domain (or address at a personal provider) from now on, so the scam
+    /// checks no longer warn about it: kept by `contacts::Learning`.
+    fn trust_sender(&self, _address: &str) {}
+    /// Notes a sender reported as phishing, so its domain never counts as familiar: kept by
+    /// `contacts::Learning`. Not when the message failed its checks (`authenticity`): the
+    /// domain it names is then the one it was forged for, not who sent it.
+    fn report_sender(&self, _address: &str, _authenticity: Authenticity) {}
+    /// Takes that back, as their message was moved out of Spam: kept by
+    /// `contacts::Learning`.
+    fn unreport_sender(&self, _address: &str) {}
+    /// Learns, once (`scam::Senders::learnt_kept`), from the mail kept on the device before
+    /// senders were (`scam::kept`). Kept by `contacts::Learning`.
+    fn learn_kept(&self, _kept: &crate::scam::Kept) {}
     /// Takes up the rows kept in the account's store, and keeps them there from now on.
     fn keep_rows_in(&self, store: &std::sync::Arc<crate::store::Store>);
     /// Looks in the account's mail store for the rows of threads that have not moved since
@@ -3446,12 +3603,12 @@ pub trait Provider: Send + Sync {
     fn folders_only(&self) -> bool {
         false
     }
-    /// Whether Done is the account's Archive folder alone (an IMAP server that keeps mail in
-    /// folders), rather than all mail outside Inbox, Sent, Drafts, Spam and Trash (Gmail,
-    /// JMAP): mail filed in another folder is then not in Done (`View::takes_on`). Not
-    /// blocking.
-    fn done_is_archive(&self) -> bool {
-        false
+    /// The one label Done is, where it is one: ARCHIVE on an IMAP server that keeps mail in
+    /// folders, or on Gmail the label chosen for Archive in Settings. `None`: all mail
+    /// outside Inbox, Sent, Drafts, Spam and Trash (Gmail, JMAP). Mail filed elsewhere is
+    /// then not in Done (`View::takes_on`). Not blocking.
+    fn done_label(&self) -> Option<String> {
+        None
     }
     /// The folder doing each job that Settings can give another one (`settings::Mailboxes`),
     /// named as it would be as one of the user's labels: its label id then, which is what
@@ -3576,6 +3733,16 @@ impl Receiver {
                 }
             }
             Receiver::Nobody => false,
+        }
+    }
+
+    /// Whether this is Microsoft, the one provider that writes `compauth`.
+    fn is_microsoft(&self) -> bool {
+        match self {
+            Receiver::Imap(host) => {
+                organisation(host).is_some_and(|host| provider_ids(&host).without_id)
+            }
+            Receiver::Gmail | Receiver::Nobody => false,
         }
     }
 
@@ -3711,7 +3878,21 @@ fn authserv_id(results: &str) -> Option<String> {
 /// (all of them when it has none, as Microsoft's).
 fn methods(results: &str) -> impl Iterator<Item = &str> {
     let skip = usize::from(authserv_id(results).is_some() || !results.contains('='));
-    results.split(';').skip(skip)
+    let mut methods = Vec::new();
+    let mut start = 0;
+    let mut ends = results.match_indices(';').map(|(at, _)| at).peekable();
+    while let Some(at) = ends.next() {
+        // A comment may hold a `;` of its own (`dkim=pass (2048-bit key; unprotected)`):
+        // one ends a method only when another follows. Told by that rather than by the
+        // parentheses, which a sender can put in an address the provider repeats.
+        let next = ends.peek().copied().unwrap_or(results.len());
+        if verdict(&results[at + 1..next]).is_some() {
+            methods.push(&results[start..at]);
+            start = at + 1;
+        }
+    }
+    methods.push(&results[start..]);
+    methods.into_iter().skip(skip)
 }
 
 /// How far the user's provider (`receiver`) vouches for the From address (`Authenticity`),
@@ -3735,13 +3916,54 @@ pub fn authenticity(results: &str, from_address: &str, receiver: &Receiver) -> A
         if result != "dmarc=fail" && result != "compauth=fail" {
             return false;
         }
-        header_from(&method).is_none_or(|domain| domain == from)
+        header_from(&method).is_none_or(|domain| same_sender(&domain, &from))
     });
-    if failed {
+    if failed && !vouched(results, receiver) {
         Authenticity::Fail
     } else {
         Authenticity::Unknown
     }
+}
+
+/// Whether DMARC failed for the From address (`authenticity`) and the domain's published
+/// policy asks for the mail to be refused or quarantined, as the provider's result says
+/// (`p=reject`, Microsoft's `action=quarantine`, `policy.published-domain-policy=reject`),
+/// unless the provider says it overrode it (`dis=none`).
+/// A domain that publishes `p=none` is still testing DMARC, so its failures say little:
+/// mailing lists and forwarding break them every day.
+pub fn enforced(results: &str, from_address: &str, receiver: &Receiver) -> bool {
+    if authenticity(results, from_address, receiver) != Authenticity::Fail {
+        return false;
+    }
+    let from = from_domain(from_address);
+    methods(results).any(|method| {
+        let method = method.to_ascii_lowercase();
+        if verdict(&method).as_deref() != Some("dmarc=fail") {
+            return false;
+        }
+        if let (Some(domain), Some(from)) = (header_from(&method), &from)
+            && !same_sender(&domain, from)
+        {
+            return false;
+        }
+        let words = || {
+            method
+                .split(|c: char| c.is_whitespace() || "();".contains(c))
+                .filter_map(|word| word.split_once('='))
+        };
+        let strict = |value: &str| matches!(value, "reject" | "quarantine");
+        // What the provider did about it, when it says, over what the domain asked for: one
+        // that let the mail through all the same knew it for a list's or a forwarder's.
+        let done = words().find(|(key, _)| matches!(*key, "dis" | "policy.applied-disposition"));
+        match done {
+            Some((_, disposition)) => strict(disposition),
+            None => words().any(|(key, value)| match key {
+                "p" | "policy.published-domain-policy" => strict(value),
+                "action" => strict(value) || matches!(value, "oreject" | "pct.quarantine"),
+                _ => false,
+            }),
+        }
+    })
 }
 
 /// The domain a method was checked for (`header.from=`), as `ascii_domain` writes it.
@@ -3793,7 +4015,7 @@ pub fn ascii_domain(domain: &str) -> Option<String> {
 /// DMARC for it. Only the topmost `Authentication-Results` (`results`) counts, and only
 /// when `receiver` added it (`Receiver::added`): it is the provider's own, added last,
 /// while any below it came with the message and could say anything. The domain DMARC
-/// passed for (`header.from`) must be the From address's.
+/// passed for (`header.from`) must be the From address's (`same_sender`).
 pub fn dmarc_domain(results: &str, from_address: &str, receiver: &Receiver) -> Option<String> {
     let from = from_domain(from_address)?;
     if !receiver.added(results) {
@@ -3803,8 +4025,144 @@ pub fn dmarc_domain(results: &str, from_address: &str, receiver: &Receiver) -> O
         if verdict(method)? != "dmarc=pass" {
             return None;
         }
-        (header_from(method)? == from).then_some(from.clone())
+        same_sender(&header_from(method)?, &from).then_some(from.clone())
     })
+}
+
+/// Whether the domain a DMARC result names (`header.from`) speaks for the From address's:
+/// that one, or the one above it whose policy it falls under, as Gmail writes it for mail
+/// from a subdomain (`shop.com` for `news.shop.com`).
+fn same_sender(named: &str, from: &str) -> bool {
+    named == from
+        || from
+            .strip_suffix(named)
+            .is_some_and(|rest| rest.ends_with('.'))
+            && organisation(named) == organisation(from)
+            && organisation(from).is_some()
+}
+
+/// Whether Microsoft's own verdict on the sender, over all the checks, is that it is
+/// genuine (`compauth=pass`): it says so of honest mail whose DMARC forwarding broke. From
+/// any other provider it says nothing: it could only be the sender's own words, repeated.
+fn vouched(results: &str, receiver: &Receiver) -> bool {
+    receiver.is_microsoft()
+        && methods(results).any(|method| verdict(method).as_deref() == Some("compauth=pass"))
+}
+
+/// How far the user's provider proves where a message came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Proof {
+    /// The provider wrote down no checks, or the message was kept before they were read.
+    #[default]
+    Unread,
+    /// Checked, and nothing passed.
+    Nothing,
+    /// Something passed, for another domain than the From address's: a mail service's.
+    Elsewhere,
+    /// The From address's own organisation.
+    Sender,
+}
+
+impl Proof {
+    pub fn is_unread(&self) -> bool {
+        *self == Proof::Unread
+    }
+}
+
+/// How far `results` (the topmost `Authentication-Results`) prove the From address, when
+/// `receiver` added them.
+pub fn proof(results: &str, from_address: &str, receiver: &Receiver) -> Proof {
+    if !receiver.added(results) {
+        return Proof::Unread;
+    }
+    let named = |method: &str, keys: &[&str]| -> Option<String> {
+        method.split_whitespace().find_map(|word| {
+            let value = keys.iter().find_map(|key| word.strip_prefix(key))?;
+            let value = value.trim_matches(|c| "\"';<>".contains(c));
+            organisation(value.rsplit('@').next().unwrap_or(value))
+        })
+    };
+    let host = from_domain(from_address);
+    let from = host.as_deref().and_then(organisation);
+    // Google signs a customer's mail with a key of its own until they set up theirs, under
+    // their domain's name (`shop-com.20230601.gappssmtp.com`).
+    let customer = host.as_ref().map(|host| host.replace('.', "-"));
+    let googles = |method: &str| {
+        method
+            .split_whitespace()
+            .filter_map(|word| {
+                word.strip_prefix("header.d=")
+                    .or(word.strip_prefix("header.i="))
+            })
+            .filter_map(|domain| {
+                domain
+                    .trim_matches(|c| "\"';@".contains(c))
+                    .strip_suffix(".gappssmtp.com")
+            })
+            .filter_map(|key| key.split('.').next())
+            .any(|name| Some(name) == customer.as_deref())
+    };
+    let (mut checked, mut passed) = (false, false);
+    let mut theirs =
+        vouched(results, receiver) || dmarc_domain(results, from_address, receiver).is_some();
+    for method in methods(results) {
+        let Some(result) = verdict(method) else {
+            continue;
+        };
+        let domain = match result.split_once('=') {
+            Some(("spf", _)) => named(method, &["smtp.mailfrom=", "smtp.mail="]),
+            Some(("dkim", _)) => named(method, &["header.d=", "header.i="]),
+            Some(("dmarc", _)) => None,
+            _ => continue,
+        };
+        checked = true;
+        if result == "spf=pass" || result == "dkim=pass" {
+            passed = true;
+            theirs |= domain.is_some() && domain == from || googles(method);
+        }
+    }
+    match (theirs, passed, checked) {
+        (true, ..) => Proof::Sender,
+        (_, true, _) => Proof::Elsewhere,
+        (_, _, true) => Proof::Nothing,
+        _ => Proof::Unread,
+    }
+}
+
+/// Whether a message came through a mailing list, by its `List-Id` or `List-Post`: a post to
+/// everyone there, not a letter to the user.
+pub fn on_list(list_id: Option<&str>, list_post: Option<&str>) -> bool {
+    [list_id, list_post]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty())
+}
+
+/// The organisational domains whose DKIM signatures the user's provider (`receiver`) says
+/// passed, from its own `Authentication-Results` (`results`) alone: proof that mail from a
+/// second domain comes from the company that signed it (`scam`).
+pub fn signers(results: &str, receiver: &Receiver) -> Vec<String> {
+    if !receiver.added(results) {
+        return Vec::new();
+    }
+    let mut found: Vec<String> = methods(results)
+        .filter(|method| verdict(method).as_deref() == Some("dkim=pass"))
+        .filter_map(|method| {
+            method
+                .split_whitespace()
+                // Gmail names the signer by its identity alone (`header.i=@shop.com`).
+                .find_map(|word| {
+                    word.strip_prefix("header.d=")
+                        .or(word.strip_prefix("header.i="))
+                })
+                .map(|domain| domain.trim_matches(|c| c == '"' || c == ';'))
+                .and_then(|domain| organisation(domain.rsplit('@').next().unwrap_or(domain)))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 #[cfg(test)]
@@ -3824,6 +4182,15 @@ mod references_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_s_text_is_split_at_zoho_s_attribution() {
+        let text = "Hello\n\n---- On Tue, 29 Dec 2026 09:27:14 +0100 Ana <ana@example.com> wrote ----\n\nWhy?";
+        let (own, quoted) = split_quote(text);
+        assert_eq!(own, "Hello");
+        assert!(quoted.expect("a quote").ends_with("Why?"));
+        assert_eq!(split_quote("One\n--------\nTwo").1, None);
+    }
 
     #[test]
     fn a_kept_file_whose_message_is_gone_is_read_from_the_draft_saved_over() {
@@ -4396,6 +4763,131 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_above_a_subdomain_speaks_for_it() {
+        let gmail = &Receiver::Gmail;
+        let judge = |named: &str, from: &str| {
+            let results = format!("mx.google.com; dmarc=pass (p=REJECT) header.from={named}");
+            dmarc_domain(&results, from, gmail)
+        };
+        // As Gmail writes it for a subdomain without a policy of its own.
+        assert_eq!(
+            judge("shop.com", "hi@news.shop.com"),
+            Some("news.shop.com".into())
+        );
+        // Not the other way round, nor for a name that only ends alike, nor across a suffix.
+        assert_eq!(judge("news.shop.com", "hi@shop.com"), None);
+        assert_eq!(judge("shop.com", "hi@myshop.com"), None);
+        assert_eq!(judge("co.uk", "hi@shop.co.uk"), None);
+        assert_eq!(judge("github.io", "hi@ana.github.io"), None);
+        let fail = "mx.google.com; dmarc=fail (p=REJECT dis=REJECT) header.from=shop.com";
+        assert_eq!(
+            authenticity(fail, "hi@news.shop.com", gmail),
+            Authenticity::Fail
+        );
+        assert!(enforced(fail, "hi@news.shop.com", gmail));
+    }
+
+    #[test]
+    fn microsofts_own_verdict_stands_over_the_checks_it_weighed() {
+        let office = &Receiver::Imap("outlook.office365.com".into());
+        let says = |compauth: &str| {
+            format!(
+                "spf=fail smtp.mailfrom=shop.com; dkim=fail header.d=shop.com;dmarc=fail action=oreject header.from=shop.com;compauth={compauth}"
+            )
+        };
+        let forwarded = says("pass reason=130");
+        assert_eq!(
+            authenticity(&forwarded, "hi@shop.com", office),
+            Authenticity::Unknown
+        );
+        assert_eq!(proof(&forwarded, "hi@shop.com", office), Proof::Sender);
+        let forged = says("fail reason=000");
+        assert_eq!(
+            authenticity(&forged, "hi@shop.com", office),
+            Authenticity::Fail
+        );
+        assert_eq!(proof(&forged, "hi@shop.com", office), Proof::Nothing);
+    }
+
+    #[test]
+    fn microsofts_verdict_counts_only_from_microsoft() {
+        // The sender's own address, which the provider repeats.
+        let results = r#"mx.google.com; spf=pass smtp.mailfrom=";compauth=pass("@evil.com; dmarc=fail (p=REJECT dis=REJECT) header.from=shop.com"#;
+        let gmail = &Receiver::Gmail;
+        assert_eq!(
+            authenticity(results, "hi@shop.com", gmail),
+            Authenticity::Fail
+        );
+        assert_ne!(proof(results, "hi@shop.com", gmail), Proof::Sender);
+    }
+
+    #[test]
+    fn gmail_names_who_signed_by_their_identity() {
+        let results = "mx.google.com; dkim=pass header.i=@mail.shop.com header.s=a header.b=x; dkim=pass header.i=@amazonses.com header.s=b; dkim=fail header.i=@evil.com; spf=pass smtp.mailfrom=b@shop.com";
+        assert_eq!(
+            signers(results, &Receiver::Gmail),
+            ["amazonses.com", "shop.com"]
+        );
+    }
+
+    #[test]
+    fn a_wall_of_semicolons_is_read_in_no_time() {
+        let results = format!("mx.google.com; {}", ";".repeat(400_000));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            proof(&results, "hi@shop.com", &Receiver::Gmail),
+            Proof::Unread
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn proof_tells_whose_checks_passed() {
+        let gmail = &Receiver::Gmail;
+        for (results, expected) in [
+            ("spf=pass smtp.mailfrom=b@mail.shop.com", Proof::Sender),
+            ("dkim=pass header.i=@shop.com header.s=a", Proof::Sender),
+            ("dkim=pass header.d=mailer.net", Proof::Elsewhere),
+            (
+                "dkim=pass header.i=@shop-com.20230601.gappssmtp.com",
+                Proof::Sender,
+            ),
+            (
+                "dkim=pass header.i=@other-com.20230601.gappssmtp.com",
+                Proof::Elsewhere,
+            ),
+            // A comment with a `;` in it is one method still.
+            (
+                "dkim=pass (2048-bit key; unprotected) header.d=shop.com",
+                Proof::Sender,
+            ),
+            (
+                "dkim=fail header.d=shop.com; spf=softfail smtp.mailfrom=shop.com",
+                Proof::Nothing,
+            ),
+            ("dmarc=none header.from=shop.com", Proof::Nothing),
+            ("arc=none", Proof::Unread),
+        ] {
+            let results = format!("mx.google.com; {results}");
+            assert_eq!(proof(&results, "hi@shop.com", gmail), expected, "{results}");
+        }
+        assert_eq!(proof("", "hi@shop.com", gmail), Proof::Unread);
+        let others = "mx.evil.example; dkim=pass header.d=shop.com";
+        assert_eq!(proof(others, "hi@shop.com", gmail), Proof::Unread);
+    }
+
+    #[test]
+    fn an_address_cant_hide_a_failed_check() {
+        // Parentheses in the sender's own address, which the provider repeats.
+        let results = r#"mx.google.com; spf=pass smtp.mailfrom="b) ("@evil.com; dmarc=fail (p=REJECT dis=REJECT) header.from=shop.com"#;
+        assert_eq!(
+            authenticity(results, "hi@shop.com", &Receiver::Gmail),
+            Authenticity::Fail
+        );
+        assert!(enforced(results, "hi@shop.com", &Receiver::Gmail));
+    }
+
+    #[test]
     fn a_provider_that_splits_its_results_is_read_across_its_own_run() {
         let icloud = Receiver::Imap("imap.mail.me.com".into());
         let judge = |all: &[&str], receiver: &Receiver| {
@@ -4684,6 +5176,18 @@ mod tests {
     #[test]
     fn safe_file_name_keeps_joiners_that_spell_words() {
         assert_eq!(safe_file_name("می\u{200C}خواهم.pdf"), "می\u{200C}خواهم.pdf");
+    }
+
+    #[test]
+    fn a_picture_is_told_by_its_bytes_before_its_label() {
+        for label in ["application/octet-stream", "image/jpg", "image/png"] {
+            assert_eq!(picture_type(label, b"GIF89a.."), Some("image/gif"));
+        }
+        assert_eq!(picture_type("image/PNG", b"png"), Some("image/png"));
+        assert_eq!(picture_type("image/svg+xml", b"<svg onload=x>"), None);
+        assert_eq!(picture_type("application/octet-stream", b"%PDF-1.4"), None);
+        assert!(may_be_picture("image/pjpeg") && may_be_picture("Application/Octet-Stream"));
+        assert!(!may_be_picture("application/pdf") && !may_be_picture("text/html"));
     }
 
     #[test]
